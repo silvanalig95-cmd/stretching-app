@@ -81,7 +81,7 @@ async function main() {
   const store = await new Store().init();
   ctx.store = store;
   initFilters();
-  aiStatus();   // is the AI helper set up? (cached for the buttons that depend on it; nothing is sent to Google)
+  aiStatus().then(() => ctx.hooks.renderResults?.());   // is the AI helper set up? (cached for the buttons that depend on it; nothing is sent to Google). If the answer comes after the first drawing, draw again.
   ctx.hooks.toast = toast;
   ctx.hooks.navigate = navigate;
   ctx.hooks.openTeacher = openTeacher;

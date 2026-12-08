@@ -340,6 +340,12 @@ if (want(1)) {
     ok(!(await ranked()).includes(first), 'never suggested again');
     ok(await page.locator('.toast', { hasText: 'Won’t suggest this video again' }).count() >= 1, 'says what happened');
     // --- the whole channel
+    // (which video comes next depends on the day, and a few starter videos have no channel yet: go on to one that has)
+    for (let i = 0; i < 15 && !(await U(page, () => window.__unfurl.state.videos[window.__unfurl.ui.featuredId]?.channel)); i++) {
+      const was = await featuredId(page);
+      await page.click('#another');   // (Playwright scrolls the button into view itself, as a person would)
+      await page.waitForFunction((b) => window.__unfurl.ui.featuredId !== b, was);
+    }
     const second = await featuredId(page);
     const channel = await U(page, (id) => window.__unfurl.state.videos[id].channel, second);
     ok(channel, 'the next video has a known channel');
@@ -1787,7 +1793,7 @@ if (want(7)) {
       gem.reply(reply);
       await page.click('details[data-menu=ai] summary');
       await page.click('details[data-menu=ai] [data-ai=text]');
-      await page.waitForSelector('.toast.error, .toast[data-kind=error]', { timeout: 10000 }).catch(() => {});
+      await page.waitForFunction((src) => [...document.querySelectorAll('.toast')].some((t) => new RegExp(src, 'i').test(t.textContent)), expect.source, { timeout: 10000 }).catch(() => {});
       const toasts = (await page.locator('.toast').allInnerTexts()).join(' | ');
       ok(expect.test(toasts), `${JSON.stringify(reply)} -> ${toasts}`);
       await page.waitForTimeout(300);
@@ -2022,7 +2028,8 @@ console.log('\nWorld 9: the nightly sweep — settings, "Run it now" on the serv
 if (want(9)) {
   const yt = await fakeYouTubeServer();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'unfurl-e2e-sweep-'));
-  const server = await startServer({ dataDir, env: { UNFURL_YT_UPSTREAM: yt.url, UNFURL_SWEEP_TICK: '1', UNFURL_SWEEP_IDLE: '0' } });
+  // (the scheduler's clock is pinned to midday UTC, outside every possible window, so no scheduled run can start by itself whatever time the test runs at)
+  const server = await startServer({ dataDir, env: { UNFURL_YT_UPSTREAM: yt.url, UNFURL_SWEEP_TICK: '1', UNFURL_SWEEP_IDLE: '0', UNFURL_SWEEP_NOW: '2026-10-17T12:00:00' } });
   const page = await newPage(browser, server);
 
   await step('Settings has the panel: off by default, with the moment YouTube’s day ends shown in your own time', async () => {
@@ -2122,8 +2129,7 @@ if (want(10)) {
 
   await step('"Another one" from the buttons below the player lands on the new video', async () => {
     const before = await featuredId(page);
-    await page.locator('#another').scrollIntoViewIfNeeded();
-    await page.click('#another');
+    await page.click('#another');   // (it is below the player: Playwright scrolls down to it, as a person would)
     await page.waitForFunction((b) => window.__unfurl.ui.featuredId !== b, before);
     await landed('after Another one');
   });
