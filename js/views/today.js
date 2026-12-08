@@ -196,6 +196,26 @@ export function renderResults() {
   renderAlts();
   const btn = document.getElementById('find');
   if (btn) { btn.disabled = ctx.ui.busy; btn.textContent = ctx.ui.busy ? 'Working…' : 'Find my routine'; }
+  revealNow();
+}
+
+/**
+ * The page is tall (the question and the muscle chips come first), so after a search, "Another one" or a click on any video it should
+ * land on the routine instead of leaving it below the fold. The header sticks to the top, so its height is left free.
+ */
+function revealNow() {
+  const want = ctx.ui.reveal;
+  if (!want || !slots.featured?.isConnected) return;
+  if (want === 'video' && ctx.ui.busy) return;   // it has not arrived yet: the search asks again when it has
+  ctx.ui.reveal = null;
+  requestAnimationFrame(() => {
+    const target = want === 'results' && slots.log?.firstElementChild ? slots.log : (document.querySelector('#featured-slot .featured') ?? slots.featured);
+    if (!target?.isConnected) return;
+    const bar = document.querySelector('.top');
+    const stuck = bar && getComputedStyle(bar).position === 'sticky' ? bar.getBoundingClientRect().height : 0;
+    const reduce = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: Math.max(0, target.getBoundingClientRect().top + window.scrollY - stuck - 10), behavior: reduce ? 'auto' : 'smooth' });
+  });
 }
 
 export function renderLog() {
@@ -298,7 +318,7 @@ function renderCombo() {
           h('button', { class: 'btn small ghost', type: 'button', 'data-part': pi, onclick: () => play(v.id, { navigate: false }) }, 'Play'));
       })),
       h('div', { class: 'actions' },
-        h('button', { class: 'btn primary small', type: 'button', 'data-start': ci, onclick: () => { startCombo(c); window.scrollTo({ top: 0, behavior: 'smooth' }); } }, 'Start this combo'),
+        h('button', { class: 'btn primary small', type: 'button', 'data-start': ci, onclick: () => { startCombo(c); } }, 'Start this combo'),
         h('button', { class: 'btn small', type: 'button', onclick: () => { for (const p of c.parts) addToLibrary(ctx.state, p.video.id); ctx.store.save(); toast(`Added ${c.parts.length} videos to your library.`, 'success'); renderFeaturedInfo(); renderAlts(); } }, 'Add all to library'))))),
     ));
 }
@@ -421,7 +441,7 @@ function videoCard(r) {
   // the whole card plays the video (the title button covers it); the teacher's name on top of it opens their page
   return h('article', { class: 'vcard', 'data-video': v.id },
     h('span', { class: 'thumb' }, h('img', { src: thumb(v.id), alt: '', loading: 'lazy', onerror: (e) => e.target.remove() }), h('span', { class: 'len' }, lengthText(v))),
-    h('span', { class: 'vtitle' }, h('button', { class: 'vplay', type: 'button', onclick: () => { play(v.id); window.scrollTo({ top: 0, behavior: 'smooth' }); }, 'aria-label': `Play ${v.title}` }, v.title)),
+    h('span', { class: 'vtitle' }, h('button', { class: 'vplay', type: 'button', onclick: () => play(v.id), 'aria-label': `Play ${v.title}` }, v.title)),
     h('span', { class: 'vmeta' }, teacherLink(v) ?? 'unknown channel', ' · fit ', `${Math.round((r.parts.match ?? 0) * 100)}%`),
     h('span', { class: 'badges' },
       styleBadge(v), voiceBadge(v),

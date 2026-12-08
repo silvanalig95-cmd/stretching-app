@@ -36,6 +36,7 @@ export const ctx = {
     combos: null,          // the last combo search: {combos, bestSingle} or null
     combo: null,           // the combo being followed: {ids, index, title}
     verifiedTried: false,
+    reveal: null,          // set when the page should scroll to the routine once it is drawn: 'results' (a search has started) or 'video'
     analysis: null,        // the video last looked at in Library > "Look at a video first": {video, report, notes}
   },
   get state() { return this.store.state; },
@@ -183,12 +184,14 @@ export function suggestNow() {
 export function another() {
   ctx.ui.salt++;
   if (!pick(true)) { ctx.ui.shown.clear(); if (!pick(false)) return false; ctx.hooks.toast('That’s everything that matches. Starting over.'); }
+  ctx.ui.reveal = 'video';
   ctx.hooks.renderResults();
   return true;
 }
 
 export function play(videoId, { navigate = true } = {}) {
   setFeatured(videoId);
+  ctx.ui.reveal = 'video';   // whoever asked (a card, the Library, a teacher's page), the page should land on the video, not on the question above it
   if (navigate) ctx.hooks.navigate('today');
   ctx.hooks.renderResults();
 }
@@ -207,6 +210,7 @@ export async function findRoutine({ web = ctx.state.prefs.searchWeb } = {}) {
   const { ui, state, store } = ctx;
   if (ui.busy) return;
   ui.busy = true; ui.log = []; ui.report = null; ui.foundIds = new Set(); ui.salt = 0; ui.shown.clear();
+  ui.reveal = 'results';   // bring the progress into view now, and the routine itself when it is there
   ctx.hooks.renderResults();
 
   const api = web ? client() : null;
@@ -236,6 +240,7 @@ export async function findRoutine({ web = ctx.state.prefs.searchWeb } = {}) {
   if (ctx.hasKey) await enrichTop();
   if (!pick(false)) ui.featuredId = null;
   ui.busy = false;
+  ui.reveal = 'video';
   ctx.hooks.renderResults();
 }
 

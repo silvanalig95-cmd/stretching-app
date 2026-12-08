@@ -10,6 +10,10 @@ Your library, history and ratings are never left behind by an update:
 - When the **analysis** gets smarter, the app re-analyses everything you already have from the raw text and comments it stored; nothing is re-fetched and nothing is lost.
 - A damaged file is set aside (never deleted) and the latest good backup is restored.
 
+## 0.13.1
+
+**The page now lands on the video.** On Today the question and the muscle chips come first, so after a search the routine could be a screen or two below where you were looking, and clicking another video (under “More that fit”, in the Library, on a teacher's page, in the Journal, in a combo) left the new video above or below what you could see. Now the page scrolls to the video whenever a search finishes (and to the search's progress while it runs), when you press “Another one”, and when you play anything from anywhere; the video's top edge ends up just under the header, on a phone too. It scrolls smoothly (or at once if your system asks for reduced motion).
+
 ## 0.13.0
 
 **Use up the day's leftover YouTube allowance.** YouTube's free allowance (10,000 units a day) starts again at midnight in California, which is 09:00 in Germany, and whatever is left until then is simply lost. Settings now has **“Use up the day's leftover allowance”**: a little before that moment the server spends what is left, on what Olympus otherwise does by hand, and keeps a reserve you choose untouched.

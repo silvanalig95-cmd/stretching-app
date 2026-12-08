@@ -2088,6 +2088,76 @@ if (want(9)) {
   server.stop(); yt.close();
 }
 
+// ================================================================== World 10: landing on the video
+console.log('\nWorld 10: after a search or a click on another video, the page lands on the video');
+if (want(10)) {
+  const server = await startServer();
+  const page = await newPage(browser, server);
+  const top = () => U(page, () => { const r = document.querySelector('#featured-slot .featured')?.getBoundingClientRect(); return r ? Math.round(r.top) : null; });
+  const landed = async (what) => {
+    await page.waitForFunction(() => { const r = document.querySelector('#featured-slot .featured')?.getBoundingClientRect(); return r && r.top >= 0 && r.top < 140; }, null, { timeout: 8000 })
+      .catch(async () => { throw new Error(`${what}: the video is not at the top of the page (its top is ${await top()} px, the page is scrolled ${await U(page, () => Math.round(window.scrollY))} px)`); });
+  };
+
+  await step('a search ends with the video at the top of the page, not the question above it', async () => {
+    await waitFeatured(page);
+    await U(page, () => window.scrollTo(0, 0));
+    await page.click('#find');
+    await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 15000 });
+    await landed('after Find');
+    ok((await page.evaluate(() => window.scrollY)) > 200, 'the page did scroll: the question and the muscle chips are above it');
+  });
+
+  await step('clicking another video under "More that fit" (from far below) brings that video to the top', async () => {
+    const before = await featuredId(page);
+    await U(page, () => window.scrollTo(0, document.body.scrollHeight));
+    const card = page.locator('#alts-slot .vcard').nth(1);
+    const id = await card.getAttribute('data-video');
+    ok(id && id !== before, 'a different video');
+    await card.click({ position: { x: 20, y: 20 } });
+    await page.waitForFunction((i) => window.__unfurl.ui.featuredId === i, id);
+    await landed('after clicking a card');
+    eq(await page.locator('#featured-slot .featured').getAttribute('data-video'), id);
+  });
+
+  await step('"Another one" from the buttons below the player lands on the new video', async () => {
+    const before = await featuredId(page);
+    await page.locator('#another').scrollIntoViewIfNeeded();
+    await page.click('#another');
+    await page.waitForFunction((b) => window.__unfurl.ui.featuredId !== b, before);
+    await landed('after Another one');
+  });
+
+  await step('a video played from the Library, or from a teacher’s page, also lands on the video', async () => {
+    await goto(page, 'library'); await page.click('#tab-suggestions');
+    await U(page, () => window.scrollTo(0, 400));
+    const row = page.locator('.row-card[data-video]').nth(2);
+    const id = await row.getAttribute('data-video');
+    await row.locator('button.primary', { hasText: 'Play' }).click();
+    await page.waitForFunction((i) => window.__unfurl.ui.featuredId === i && window.__unfurl.ui.tab === 'today', id);
+    await landed('after Play in the Library');
+    await U(page, () => window.__unfurl.hooks.openTeacher('Yoga With Adriene'));
+    await page.waitForSelector('#teacher-videos .vcard');
+    const tid = await page.locator('#teacher-videos .vcard').first().getAttribute('data-video');
+    await page.locator('#teacher-videos .vcard .vplay').first().click();
+    await page.waitForFunction((i) => window.__unfurl.ui.featuredId === i && window.__unfurl.ui.tab === 'today', tid);
+    await landed('after Play on a teacher’s page');
+  });
+
+  await step('on a phone too (the header sticks to the top, the menu is at the bottom)', async () => {
+    const phone = await newPage(browser, server, { viewport: { width: 390, height: 844 } });
+    await waitFeatured(phone);
+    await phone.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+    await phone.locator('#alts-slot .vcard').nth(2).click({ position: { x: 20, y: 20 } });
+    await phone.waitForFunction(() => { const r = document.querySelector('#featured-slot .featured')?.getBoundingClientRect(); return r && r.top >= 0 && r.top < 120; }, null, { timeout: 8000 });
+    await shot(phone, '95-lands-on-video-phone');
+    await phone.context_.close();
+  });
+
+  await page.context_.close();
+  server.stop();
+}
+
 // ------------------------------------------------------------------ report
 
 await browser.close();
