@@ -130,6 +130,7 @@ fieldset.group legend { font-size: .8rem; text-transform: uppercase; letter-spac
 .badge.gem { background: var(--warm-soft); color: var(--warm); font-weight: 600; }
 .badge.warn { background: var(--danger-soft); color: var(--danger); }
 .badge.fav { background: var(--warm-soft); color: var(--warm); font-weight: 600; }
+.badge.score { background: var(--surface-2); color: var(--muted); font-variant-numeric: tabular-nums; } .badge.score.low { background: var(--warm-soft); color: var(--warm); }
 .badge.rate-much { background: var(--accent-soft); } .badge.rate-none { background: var(--warm-soft); }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .why ul { margin: 0 0 8px; padding-left: 1.2rem; }
@@ -527,6 +528,10 @@ details.menu .menu-items button[aria-checked="true"] { font-weight: 600; }
 #teacher-ai .ai-library { border-top: 0; margin-top: 0; padding-top: 0; }
 .teacher-browse { margin-top: 18px; } .teacher-browse h2 { margin: 18px 0 4px; }
 label.check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--fs-sm); color: var(--muted); }
+
+/* ---- the quality filter */
+#quality-panel input[type=range] { width: 100%; } #quality-panel .chips { margin: 8px 0 12px; }
+fieldset.kinds { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 8px 12px 10px; margin: 12px 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 4px 14px; } fieldset.kinds legend { padding: 0 6px; color: var(--muted); font-size: var(--fs-sm); }
 
 /* ---- the nightly sweep */
 .sweep-opts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; margin: 12px 0; } .sweep-opts > * { min-width: 0; } .sweep-opts input[type=number] { width: 6rem; }

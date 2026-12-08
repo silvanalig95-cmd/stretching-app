@@ -382,6 +382,7 @@ function reasonsBlock(entry, wanted) {
     h('h3', null, 'Why this one'),
     lines.length ? h('ul', null, lines.map((r) => h('li', null, r)))
       : h('p', { class: 'hint' }, wanted.size ? 'A loose match: the title and description don’t say much about those muscles yet.' : 'A well-liked all-rounder.'),
+    entry.vscore != null ? h('p', { class: 'hint', id: 'video-score', title: 'How good a routine of a kind you want this is: how sure the app is that it is one, and how well it is liked (js/score.js)' }, `Quality score ${entry.vscore} of 100`, entry.vwhy?.length ? `: ${entry.vwhy.slice(0, 4).join('; ')}.` : '') : null,
     h('details', { class: 'score' }, h('summary', null, 'How it was scored'),
       h('div', { class: 'meters' },
         meter('Matches your muscles', p.match, pct), meter('Quality (likes, views, comments)', p.quality, pct),

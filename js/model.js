@@ -15,6 +15,8 @@ import { POSE_BY_ID, AREA_BY_ID, parentOf } from './lexicon.js';
 import { qualityScore, isHiddenGem, explainMatch } from './analyze.js';
 import { channelKey, channelMatcher, channelBlocker, normName } from './channel.js';
 import { voiceResolver, voiceFit, voiceText } from './teacher.js';
+import { scoreVideo, DEFAULT_KINDS, DEFAULT_MIN_SCORE } from './score.js';
+import { CATALOGUE } from '../data/teachers.js';
 
 const clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x));
 
@@ -142,6 +144,36 @@ export function predictLearned(model, video, selected) {
   return { value: clamp(value), confidence: clamp(conf / n), notes: notes.sort((a, b) => b.s - a.s).map((x) => x.text).slice(0, 2) };
 }
 
+const KNOWN_TEACHERS = new Set(CATALOGUE.map((t) => normName(t.name)));
+/** Videos that are yours (library, things you did, hand-picked links and playlists, the starter shelf) are never judged by the score. */
+const OWN_SOURCES = new Set(['manual', 'playlist', 'suggestion']);
+
+/**
+ * Everything needed to score videos for this person, built once per job: how far each teacher is trusted (your ratings, your trusted list,
+ * favourites), which kinds of routine you want, and the lowest score you accept.
+ * @returns {{min:number, wanted:string[], score:(v:object)=>object, verdict:(v:object)=>{ok:boolean, reason:string|null, score:number, why:string[]}, exempt:(v:object)=>boolean}}
+ */
+export function scoring(state, model = buildModel(state.history, state.videos)) {
+  const isFav = channelMatcher(state.favoriteChannels ?? []);
+  const channelBlocked = channelBlocker(state.blockedChannels ?? []);
+  const hidden = new Set(state.blocked ?? []);
+  const mine = new Set([...Object.keys(state.library ?? {}), ...(state.history ?? []).map((h) => h.videoId)]);
+  const wanted = state.prefs?.wantedKinds?.length ? state.prefs.wantedKinds : DEFAULT_KINDS;
+  const min = Number.isFinite(state.prefs?.minScore) ? state.prefs.minScore : DEFAULT_MIN_SCORE;
+  const trusted = state.prefs?.trusted ?? [];
+  const exempt = (v) => mine.has(v.id) || OWN_SOURCES.has(v.source);
+  const score = (v) => scoreVideo(v, { wanted, trust: teacherTrust(v, model, trusted), favorite: isFav(v), known: KNOWN_TEACHERS.has(normName(v.channel)) });
+  const verdict = (v) => {
+    if (hidden.has(v.id)) return { ok: false, reason: 'hidden', score: 0, why: ['you hid this video'] };
+    if (channelBlocked(v)) return { ok: false, reason: 'channel', score: 0, why: ['you blocked this channel'] };
+    if (!v.profile) return { ok: true, reason: null, score: 0, why: ['not read yet'] };   // (it cannot be judged before it is analysed)
+    const s = score(v);
+    if (exempt(v)) return { ok: true, reason: null, score: s.score, why: s.why };
+    return { ok: s.score >= min, reason: s.score >= min ? null : 'score', score: s.score, why: s.why };
+  };
+  return { min, wanted, score, verdict, exempt };
+}
+
 export function teacherTrust(video, model, trusted = []) {
   const base = isTrusted(video, trusted) ? 0.75 : 0.5;
   const e = model.channel.get(channelKey(video));
@@ -207,6 +239,8 @@ export function rankCandidates({
   textScores = null,   // Map id -> 0..1 relevance of the free-text terms the user typed (from the search index)
   libraryIds = null,   // Set of ids in the user's library
   collectionIds = null, // Set of ids in the collection the person picked ("Morning"): nothing else is considered
+  minScore = 0,         // the quality filter (scoring()): videos you did not choose yourself that score lower than this are not offered at all
+  wantedKinds = null,   // which kinds of routine count for that score
 }) {
   const selected = filters.areas ?? [];
   const blockedSet = new Set(blocked);
@@ -220,6 +254,12 @@ export function rankCandidates({
   for (const video of videos) {
     if (blockedSet.has(video.id) || channelBlocked(video) || video.broken || video.embeddable === false) continue;
     const inLib = !!libraryIds?.has(video.id);
+    const mine = inLib || model.doneCount.has(video.id) || OWN_SOURCES.has(video.source);
+    let vscore = null;
+    if (minScore > 0 || !mine) {   // (the score is cheap; it is shown on the cards, so work it out whenever it could be)
+      vscore = scoreVideo(video, { wanted: wantedKinds?.length ? wantedKinds : DEFAULT_KINDS, trust: teacherTrust(video, model, trusted), favorite: isFavorite(video), known: KNOWN_TEACHERS.has(normName(video.channel)) });
+      if (!mine && vscore.score < minScore) continue;
+    }
     if (filters.source === 'library' && !inLib) continue;
     if (filters.source === 'discovered' && inLib) continue;
     if (collectionIds && !collectionIds.has(video.id)) continue;
@@ -271,7 +311,7 @@ export function rankCandidates({
     score -= recencyPenalty(model, video.id, today);
 
     out.push({
-      video, score,
+      video, score, vscore: vscore?.score ?? null, vwhy: vscore?.why ?? null,
       parts: { match, quality, learned: learned.value, confidence: learned.confidence, novelty, fit, favorite: lift },
       flags: {
         favorite,

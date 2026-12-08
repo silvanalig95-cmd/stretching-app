@@ -11,7 +11,7 @@ import { attachTranscript, cleanTranscript } from '../analyze.js';
 import { blockMenu } from './blockmenu.js';
 import { favoriteButton } from './favorite.js';
 import { didTodayButton } from './quicklog.js';
-import { buildModel, coverage } from '../model.js';
+import { buildModel, coverage, scoring } from '../model.js';
 import { SearchIndex } from '../index.js';
 import { toast } from '../modal.js';
 import { analyzePanel } from './analyze.js';
@@ -28,7 +28,7 @@ const LEN = { '': null, short: [0, 10], mid: [10, 20], long: [20, 30], xl: [30, 
 const TABS = [['mine', 'My library'], ['discovered', 'Discovered'], ['suggestions', 'Suggestions']];
 
 export function mountLibrary(root) {
-  const lf = (ctx.ui.lib ??= { tab: 'mine', q: '', area: '', len: '', tag: '', style: '', voice: '', collection: '', sort: 'auto', status: '', show: 30 });
+  const lf = (ctx.ui.lib ??= { tab: 'mine', q: '', area: '', len: '', tag: '', style: '', voice: '', collection: '', sort: 'auto', status: '', show: 30, showFiltered: false });
   const listSlot = h('div', { id: 'lib-list' });
   const covSlot = h('details', { id: 'coverage', class: 'panel' });
   const tabsSlot = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Library sections' });
@@ -36,13 +36,18 @@ export function mountLibrary(root) {
   const heading = h('p', { class: 'sub', id: 'lib-summary' });
   let index = null, editing = null;
 
+  // What the quality filter turns away is not listed under Discovered (unless you ask to see it); your own videos and the starter shelf always are.
   const buckets = () => {
     const { videos, library } = ctx.state;
     const all = Object.values(videos);
+    const sc = scoring(ctx.state);
+    const found = all.filter((v) => !(v.id in library) && v.source !== 'suggestion');
+    const lowScore = found.filter((v) => sc.verdict(v).reason === 'score');
     return {
       mine: all.filter((v) => v.id in library),
-      discovered: all.filter((v) => !(v.id in library) && v.source !== 'suggestion'),
+      discovered: lf.showFiltered ? found : found.filter((v) => sc.verdict(v).reason !== 'score'),
       suggestions: all.filter((v) => v.source === 'suggestion'),
+      lowScore,
     };
   };
   const rebuild = () => { index = SearchIndex.fromVideos(ctx.state.videos, ctx.state.library); };
@@ -255,6 +260,7 @@ export function mountLibrary(root) {
     fill(tagSlot, lf.tab === 'mine' && tags.length ? h('div', { class: 'chips tagbar' }, h('span', { class: 'label inline' }, 'Tags'),
       tags.map((t) => h('button', { type: 'button', class: `chip${lf.tag === t ? ' on' : ''}`, 'aria-pressed': lf.tag === t, onclick: () => { lf.tag = lf.tag === t ? '' : t; lf.show = 30; renderList(); } }, t))) : '');
 
+    scoreSc = scoring(ctx.state);
     const voiceOf = lf.voice ? voiceResolver({ marks: ctx.state.teacherVoices, videos: Object.values(ctx.state.videos) }) : null;
     const picked = lf.tab === 'mine' ? ctx.state.collections.find((c) => c.id === lf.collection) ?? null : null;
     let list = buckets()[lf.tab].filter((v) => {
@@ -296,15 +302,19 @@ export function mountLibrary(root) {
     }[lf.tab];
     fill(listSlot,
       h('p', { class: 'hint', 'aria-live': 'polite' }, `${total} video${total === 1 ? '' : 's'}`),
+      lf.tab === 'discovered' && buckets().lowScore.length ? h('p', { class: 'hint', id: 'lib-filtered' }, lf.showFiltered ? `Showing ${buckets().lowScore.length} lower-scoring videos too (marked “Score”). ` : `${buckets().lowScore.length} lower-scoring video${buckets().lowScore.length === 1 ? ' is' : 's are'} hidden by your quality filter. `,
+        h('button', { class: 'link', type: 'button', id: 'lib-show-filtered', onclick: () => { lf.showFiltered = !lf.showFiltered; lf.show = 30; rerender(); } }, lf.showFiltered ? 'Hide them again' : 'Show them'), ' · ', h('button', { class: 'link', type: 'button', onclick: () => ctx.hooks.navigate('settings') }, 'Quality filter settings')) : null,
       total ? h('div', { class: 'rows' }, list.map((v) => row(v, model, helpful(v)))) : (buckets()[lf.tab].length ? h('p', { class: 'empty-note' }, 'Nothing matches those filters.') : empty),
       total > list.length ? h('button', { class: 'btn', type: 'button', onclick: () => { lf.show += 30; renderList(); } }, `Show more (${total - list.length} left)`) : null);
   }
 
+  let scoreSc = scoring(ctx.state);   // (set again whenever the list is drawn)
   function row(v, model, help) {
     const done = model.doneCount.get(v.id) ?? 0;
     const lib = ctx.state.library[v.id];
     const topAreas = Object.entries(v.profile?.areas ?? {}).filter(([a, s]) => s >= 0.5 && a !== 'full_body').sort((a, b) => b[1] - a[1]).slice(0, 3).map(([a]) => a);
     const reason = hiddenReason(ctx.state, v);
+    const verdict = scoreSc.verdict(v);
     return h('article', { class: 'row-card', 'data-video': v.id },
       h('button', { class: 'thumb', type: 'button', onclick: () => play(v.id), 'aria-label': `Play ${v.title}` },
         h('img', { src: thumb(v.id), alt: '', loading: 'lazy', onerror: (e) => e.target.remove() }),
@@ -315,6 +325,7 @@ export function mountLibrary(root) {
           done ? ` · done ${done}×${help != null ? `, ${Math.round(help * 100)}% helpful` : ''}` : ''),
         h('div', { class: 'badges' },
           styleBadge(v), voiceBadge(v),
+          verdict.score > 0 || !verdict.ok ? h('span', { class: `badge score${verdict.ok ? '' : ' low'}`, 'data-score': verdict.score, title: `Score ${verdict.score} of 100: ${verdict.why.join('; ')}` }, `Score ${verdict.score}`) : null,
           topAreas.map((a) => h('span', { class: 'badge' }, areaLabel(a))),
           (lib?.tags ?? []).map((t) => h('span', { class: 'badge tag' }, `#${t}`)),
           !reason && isFavoriteChannel(ctx.state, v) && h('span', { class: 'badge fav', title: 'You marked this channel as a favourite' }, '★ favourite channel'),

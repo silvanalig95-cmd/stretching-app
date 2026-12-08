@@ -5,7 +5,9 @@
 // discovery run (2 searches + details + comments for ~10 videos) is ~210 units.
 
 import { decodeEntities, parseIsoDuration, analyzeVideoText, attachComments, reanalyze } from './analyze.js';
-import { buildModel, rankCandidates, channelKey } from './model.js';
+import { buildModel, rankCandidates, channelKey, scoring } from './model.js';
+import { channelBlocker } from './channel.js';
+import { rejectedRecently } from './score.js';
 import { buildQueries, expandQueries } from './query.js';
 import { SearchIndex } from './index.js';
 import { normalize } from './lexicon.js';
@@ -283,12 +285,19 @@ export async function discover({ client, filters, state, rng, progress = () => {
   const knownTeachers = new Set();
   for (const v of Object.values(state.videos)) if (model.channelDone.has(channelKey(v))) knownTeachers.add(normalize(v.channel).replace(/ /g, ''));
 
+  const sc = scoring(state, model);   // the quality filter: what is blocked, or not a good routine of a kind you want, is neither fetched again nor kept
+  const channelHidden = channelBlocker(state.blockedChannels ?? []);
+  const hiddenIds = new Set(state.blocked ?? []);
+  const day = Math.floor(Date.now() / 864e5);
+  const skipThis = (it) => hiddenIds.has(it.id) || channelHidden(it) || rejectedRecently(state.rejected?.[it.id], sc.min, day);
+  const rejects = {};
+
   const startUnits = client.spentUnits ?? 0;
   const spent = () => (client.spentUnits ?? 0) - startUnits;
   const commentReserve = Math.min(o.commentVideos, 60);
   const searchBudget = Number.isFinite(o.budget) ? o.budget - commentReserve - 10 : Infinity;   // keep room for the comment phase
 
-  const report = { queries: [], warnings: [], newVideos: 0, newChannels: 0, commentsRead: 0, rounds: 0, examined: 0, strong: 0, spent: 0, stopped: '' };
+  const report = { queries: [], warnings: [], newVideos: 0, newChannels: 0, commentsRead: 0, rounds: 0, examined: 0, strong: 0, spent: 0, filtered: 0, stopped: '' };
   const log = { ...state.queryLog };        // grows as we go, so later rounds never repeat earlier queries
   const queryUpdates = {};
   const found = new Map();                   // id -> search item: everything surfaced this run
@@ -318,6 +327,8 @@ export async function discover({ client, filters, state, rng, progress = () => {
     for (const r of await client.videos(need)) {
       if (r.live || r.durationSec == null || r.durationSec < MIN_SEC || r.durationSec > MAX_SEC || r.embeddable === false) continue;
       const rec = reanalyze(mergeVideo(state.videos[r.id], { ...r, source: 'search', addedAt: now }));
+      const verdict = sc.verdict(rec);
+      if (!verdict.ok) { if (verdict.reason === 'score') rejects[r.id] = verdict.score; report.filtered++; continue; }
       touched.set(r.id, rec);
       if (!state.videos[r.id]) freshIds.add(r.id);
     }
@@ -345,9 +356,11 @@ export async function discover({ client, filters, state, rng, progress = () => {
         pages++;
         const prev = log[q.key] ?? {};
         queryUpdates[q.key] = log[q.key] = { ...prev, count: (prev.count ?? 0) + (pages === 1 ? 1 : 0), lastAt: now, order: q.order, nextPageToken: res.nextPageToken, q: q.q };
-        const newHere = res.items.filter((it) => !state.videos[it.id] && !found.has(it.id)).length;
+        const usable = res.items.filter((it) => !skipThis(it));
+        report.filtered += res.items.length - usable.length;
+        const newHere = usable.filter((it) => !state.videos[it.id] && !found.has(it.id)).length;
         fresh += newHere;
-        for (const it of res.items) if (!found.has(it.id)) found.set(it.id, it);
+        for (const it of usable) if (!found.has(it.id)) found.set(it.id, it);
         // Mostly videos we already know? Look further down rather than come back empty-handed.
         if (newHere >= MIN_FRESH || !res.nextPageToken || pages > o.extraPages) break;
         progress('Mostly familiar results, so looking a little further down…');
@@ -408,7 +421,7 @@ export async function discover({ client, filters, state, rng, progress = () => {
 
   report.strong = rankRun().filter((r) => isStrong(r) && freshIds.has(r.video.id)).length;
   report.spent = spent();
-  return { records: [...touched.values()], queryUpdates, channels, report };
+  return { records: [...touched.values()], queryUpdates, channels, report, rejected: rejects };
 }
 
 /**
@@ -476,11 +489,19 @@ async function recordsFor(client, ids, state, source, channelInfo) {
   const need = [...new Set(keep.map((r) => r.channelId).filter((c) => c && !state.channels[c] && c !== channelInfo?.id))];
   const channels = need.length ? await client.channels(need).catch(() => ({})) : {};
   if (channelInfo) channels[channelInfo.id] = { id: channelInfo.id, name: channelInfo.name, subscribers: channelInfo.subscribers };
-  const records = keep.map((r) => {
+  const all = keep.map((r) => {
     const subs = (channels[r.channelId] ?? state.channels[r.channelId])?.subscribers;
     return reanalyze({ ...r, source, addedAt: Date.now(), ...(subs != null ? { subscribers: subs } : {}) });
   });
-  return { records, channels, skipped: details.length - keep.length, missing: ids.length - details.length };
+  // A teacher's whole channel holds vlogs, workouts and music next to the routines: only what passes the quality filter is kept
+  // (a link, a playlist or a video you picked by hand is always taken as it is).
+  const records = [], rejected = {};
+  const sc = source === 'channel' ? scoring(state) : null;
+  for (const rec of all) {
+    const verdict = sc?.verdict(rec);
+    if (verdict && !verdict.ok) { if (verdict.reason === 'score') rejected[rec.id] = verdict.score; } else records.push(rec);
+  }
+  return { records, channels, skipped: details.length - keep.length, missing: ids.length - details.length, filtered: all.length - records.length, rejected };
 }
 
 /**
@@ -523,7 +544,8 @@ export async function importSource({ client, input, state, maxVideos = 150, prog
 
 /** Check followed teachers for uploads we haven't seen. ~2 units per teacher. */
 export async function refreshFollowed({ client, state, perChannel = 15, only = null, progress = () => {} }) {
-  const records = [], channels = {}, updated = [];
+  const records = [], channels = {}, updated = [], rejected = {};
+  let filtered = 0;
   for (const f of only ? state.following.filter((x) => x.channelId === only) : state.following) {
     progress(`Checking ${f.name}…`);
     const uploads = f.uploads ?? (await client.channel({ id: f.channelId }))?.uploads;
@@ -532,9 +554,9 @@ export async function refreshFollowed({ client, state, perChannel = 15, only = n
     updated.push({ channelId: f.channelId, uploads, lastChecked: Date.now(), found: ids.length });
     if (!ids.length) continue;
     const r = await recordsFor(client, ids, state, 'channel', { id: f.channelId, name: f.name, subscribers: state.channels[f.channelId]?.subscribers ?? null });
-    records.push(...r.records); Object.assign(channels, r.channels);
+    records.push(...r.records); Object.assign(channels, r.channels); Object.assign(rejected, r.rejected); filtered += r.filtered;
   }
-  return { records, channels, updated };
+  return { records, channels, updated, rejected, filtered };
 }
 
 /** Title + channel for a pasted link, without an API key (best effort; CORS may block it). */

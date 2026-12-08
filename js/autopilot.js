@@ -72,7 +72,7 @@ export function thinAreas(state, round = 0, n = 2) {
 export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true, progress = () => {}, shouldStop = () => false, maxMs = 90 * 60 * 1000, clock = Date.now, maxPasses = 80 } = {}) {
   const { state } = ctx;
   const t0 = clock();
-  const out = { startedLeft: quotaInfo().left, left: 0, spent: 0, steps: [], added: 0, commentsRead: 0, channelsRead: 0, searches: 0, aiRead: 0, stopped: '', notes: [] };
+  const out = { startedLeft: quotaInfo().left, left: 0, spent: 0, steps: [], added: 0, filtered: 0, commentsRead: 0, channelsRead: 0, searches: 0, aiRead: 0, stopped: '', notes: [] };
   const finish = () => { out.left = quotaInfo().left; out.spent = out.startedLeft - out.left; return out; };
   if (!client()) { out.stopped = 'no_key'; out.notes.push('There is no YouTube key to use (Settings), and the server has no shared one.'); return finish(); }
 
@@ -90,8 +90,8 @@ export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true
       if (!n || free() < 2 * n + 30) return false;
       const before = quotaInfo().left;
       const r = await refreshFollowedNow(() => {});
-      out.added += r.added ?? 0;
-      log('Followed teachers', spentSince(before), `${r.checked} checked, ${r.added ?? 0} new videos`);
+      out.added += r.added ?? 0; out.filtered += r.filtered ?? 0;
+      log('Followed teachers', spentSince(before), `${r.checked} checked, ${r.added ?? 0} new videos${r.filtered ? `, ${r.filtered} left out by the quality filter` : ''}`);
       return false;   // once is enough
     },
     libraryComments: async () => {
@@ -110,11 +110,12 @@ export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true
       const before = quotaInfo().left;
       progress(`Reading ${next.name || next.id}…`);
       const res = await importInputs(next.id, { maxVideos: max, keep: reserve });
-      const got = res.imported ?? 0;
+      const got = (res.imported ?? 0) + (res.filtered ?? 0);   // (how many it read: what the quality filter turned away counts, or a channel full of vlogs would look small)
+      out.filtered += res.filtered ?? 0;
       if (max >= next.max) state.channels[next.id] = { ...(state.channels[next.id] ?? { id: next.id, name: next.name }), swept: { at: Date.now(), max: next.max, got } };   // (a read cut short by the budget is tried again another day)
       ctx.store.save();
-      out.added += got; out.channelsRead++;
-      log(`Teacher: ${next.name || next.id}`, spentSince(before), `${got} videos (${next.why})${res.problems?.length && !got ? `: ${res.problems[0]}` : ''}`);
+      out.added += res.imported ?? 0; out.channelsRead++;
+      log(`Teacher: ${next.name || next.id}`, spentSince(before), `${res.imported ?? 0} videos kept${res.filtered ? `, ${res.filtered} left out by the quality filter` : ''} (${next.why})${res.problems?.length && !got ? `: ${res.problems[0]}` : ''}`);
       return true;
     },
     grow: async () => {
@@ -124,8 +125,8 @@ export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true
       const before = quotaInfo().left;
       progress(`Searching for ${areas.map(areaLabel).join(' & ')}…`);
       const { added, report } = await growLibrary(areas, { keep: reserve });
-      out.added += added; out.searches += report.queries?.length ?? 1; out.commentsRead += report.commentsRead ?? 0;
-      log(`Search: ${areas.map(areaLabel).join(' & ')}`, spentSince(before), `${added} new videos, ${report.commentsRead ?? 0} comments read`);
+      out.added += added; out.filtered += report.filtered ?? 0; out.searches += report.queries?.length ?? 1; out.commentsRead += report.commentsRead ?? 0;
+      log(`Search: ${areas.map(areaLabel).join(' & ')}`, spentSince(before), `${added} new videos, ${report.commentsRead ?? 0} comments read${report.filtered ? `, ${report.filtered} left out by the quality filter` : ''}`);
       noNewSearches = added ? 0 : noNewSearches + 1;
       return noNewSearches < 2;   // two empty searches in a row: more of the same would only repeat itself
     },
@@ -179,7 +180,7 @@ export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true
 
 /** A few words for a toast or a log line. */
 export function sweepSummary(r) {
-  const bits = [`${r.spent.toLocaleString()} YouTube units used`, r.added ? `${r.added} new videos` : null, r.commentsRead ? `${r.commentsRead} comments read` : null, r.channelsRead ? `${r.channelsRead} teachers read` : null,
+  const bits = [`${r.spent.toLocaleString()} YouTube units used`, r.added ? `${r.added} new videos` : null, r.filtered ? `${r.filtered} skipped by the quality filter` : null, r.commentsRead ? `${r.commentsRead} comments read` : null, r.channelsRead ? `${r.channelsRead} teachers read` : null,
     r.searches ? `${r.searches} searches` : null, r.aiRead ? `${r.aiRead} videos read by Gemini` : null].filter(Boolean);
   const why = { done: 'nothing left to do', budget: 'the reserve was reached', quota: 'the day’s allowance ran out', time: 'out of time', you: 'stopped', no_key: 'no YouTube key', key: 'the key was refused', error: 'stopped by an error' }[r.stopped] ?? r.stopped;
   return `${bits.join(', ')} (${why}).`;

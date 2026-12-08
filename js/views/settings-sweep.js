@@ -73,7 +73,7 @@ export function sweepPanel() {
         h('ul', null,
           h('li', null, 'It runs on the server with the YouTube key saved there (yours, or the shared one, whose per-person share still applies), so the server has to be on at that time. It never starts while somebody is using Olympus (it waits until nobody has for ten minutes), and runs once a day.'),
           h('li', null, 'YouTube’s day ends at midnight in California, which is why the start is “hours before it starts again”: that moment is shown in your own time. If you stretch around then, choose an earlier start or a bigger reserve, because the sweep leaves nothing for after it.'),
-          h('li', null, 'Everything it finds goes to “Discovered” (nothing is added to your library by itself) and is analysed as usual. Your own data is saved the same careful way as when you use the page.'),
+          h('li', null, 'Everything it finds goes to “Discovered” (nothing is added to your library by itself) and is analysed as usual, after passing your quality filter (above): workouts, vlogs, music and poor videos are skipped and never stored, and channels you blocked are never touched. The report says how many it skipped. Your own data is saved the same careful way as when you use the page.'),
           h('li', null, 'It needs Node.js 18 or newer next to the server. The Docker version includes it; with start.bat, install Node from nodejs.org.'),
           h('li', null, ctx.hasKey ? 'A YouTube key is set up.' : 'There is no YouTube key yet (see the first panel above): without one the sweep has nothing to spend.'))));
   }

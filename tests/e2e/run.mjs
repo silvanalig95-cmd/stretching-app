@@ -2191,6 +2191,107 @@ if (want(11)) {
   server.stop();
 }
 
+// ================================================================== World 12: the quality filter
+console.log('\nWorld 12: the quality filter — only good routines of a kind you want are kept and shown');
+if (want(12)) {
+  const server = await startServer();
+  const page = await newPage(browser, server);
+  const inject = (list) => U(page, async (items) => {
+    const { analyzeVideoText } = await import('/js/analyze.js');
+    for (const it of items) {
+      const v = { id: it.id, title: it.title, channel: it.channel ?? 'Some Channel', channelId: it.channelId, description: it.description ?? '', tags: [], durationSec: 900, views: it.views ?? 50000, likes: it.likes ?? 1500, verified: true, embeddable: true, source: 'search', addedAt: Date.now() };
+      window.__unfurl.state.videos[v.id] = { ...v, profile: analyzeVideoText(v) };
+    }
+    window.__unfurl.store.save();
+  }, list);
+  const GOOD = { id: 'GOODgood001', title: '20 Min Yin Yoga for Hips | Deep Release', description: 'a slow yin practice with long holds. pigeon pose', views: 120000, likes: 4200 };
+  const HIIT = { id: 'HIITwork001', title: '30 Min Full Body HIIT Workout - No Equipment', description: 'burn calories cardio hiit', views: 2000000, likes: 60000 };
+  const VLOG = { id: 'VLOGvlog001', title: 'My Morning Routine Vlog (productive day)', description: 'come with me', views: 300000, likes: 12000 };
+
+  await step('Settings explains the filter, starts at "Balanced", and counts what it holds back', async () => {
+    await waitFeatured(page);
+    await inject([GOOD, HIIT, VLOG]);
+    await goto(page, 'settings');
+    await page.waitForSelector('#q-min');
+    eq(await page.inputValue('#q-min'), '50');
+    ok(await page.locator('#quality-panel .chip.on', { hasText: 'Balanced' }).count() === 1, 'Balanced is selected');
+    ok((await page.locator('#q-status').innerText()).includes('2 of them score below 50 and are hidden'), await page.locator('#q-status').innerText());
+    ok(await page.isChecked('#q-kind-yoga') && await page.isChecked('#q-kind-stretch') && !(await page.isChecked('#q-kind-strength')), 'yoga and stretching count, workouts do not, until you say so');
+    await shot(page, '96-quality-filter');
+  });
+
+  await step('Discovered lists the good routine with its score, hides the workout and the vlog, says so, and can show them', async () => {
+    await goto(page, 'library'); await page.click('#tab-discovered');
+    const shown = () => page.locator('#lib-list .row-card[data-video]').evaluateAll((els) => els.map((e) => e.getAttribute('data-video')));
+    const ids = await shown();
+    ok(ids.includes(GOOD.id) && !ids.includes(HIIT.id) && !ids.includes(VLOG.id), ids.join(','));
+    ok((await page.locator('#lib-filtered').innerText()).includes('2 lower-scoring videos are hidden'), await page.locator('#lib-filtered').innerText());
+    const badge = page.locator(`.row-card[data-video="${GOOD.id}"] .badge.score`);
+    ok(Number(await badge.getAttribute('data-score')) >= 60 && (await badge.getAttribute('title')).includes('Yoga routine'), 'the score says why');
+    await page.click('#lib-show-filtered');
+    const all = await shown();
+    ok(all.includes(HIIT.id) && all.includes(VLOG.id), 'shown on request');
+    ok(Number(await page.locator(`.row-card[data-video="${HIIT.id}"] .badge.score`).getAttribute('data-score')) < 15 && await page.locator(`.row-card[data-video="${HIIT.id}"] .badge.score.low`).count() === 1, 'with a low score');
+    await page.click('#lib-show-filtered');
+  });
+
+  await step('Today never offers the hidden ones, and shows the score of the one it does offer', async () => {
+    await goto(page, 'today');
+    const ranked = await U(page, () => window.__unfurl.rankNow().map((r) => r.video.id));
+    ok(!ranked.includes(HIIT.id) && !ranked.includes(VLOG.id), 'not offered');
+    await U(page, (id) => window.__unfurl.play(id), GOOD.id);
+    await page.waitForSelector('#video-score');
+    ok(/Quality score \d+ of 100/.test(await page.locator('#video-score').innerText()), await page.locator('#video-score').innerText());
+  });
+
+  await step('a stricter or looser setting takes effect at once; the kinds that count are yours to choose', async () => {
+    await goto(page, 'settings');
+    await page.click('#quality-panel [data-level=off]');
+    await page.waitForFunction(() => document.getElementById('q-min').value === '0');
+    ok((await page.locator('#q-status').innerText()).includes('None of them scores below your minimum'), 'with the filter off nothing is held back');
+    await page.click('#quality-panel [data-level=strict]');
+    await page.waitForFunction(() => document.getElementById('q-min').value === '65');
+    await page.click('#quality-panel [data-level=balanced]');
+    await page.waitForFunction(() => document.getElementById('q-min').value === '50');
+    await page.check('#q-kind-strength');
+    await page.waitForFunction(() => window.__unfurl.state.prefs.wantedKinds.includes('strength'));
+    ok((await page.locator('#q-status').innerText()).includes('1 of them score below 50') || (await page.locator('#q-status').innerText()).includes('None of them'), 'the workout counts now: ' + await page.locator('#q-status').innerText());
+    await page.uncheck('#q-kind-strength');
+    await page.waitForFunction(() => !window.__unfurl.state.prefs.wantedKinds.includes('strength'));
+  });
+
+  await step('"Remove … from storage" takes out what is held back, and nothing of yours', async () => {
+    await page.waitForTimeout(900);
+    eq(readJson(server.dataDir, 'profile.json').prefs.minScore, 50, 'the setting is saved with your data');
+    await U(page, () => { window.__unfurl.state.library.GOODgood001 = { addedAt: Date.now(), tags: [], note: '' }; });
+    await inject([{ ...HIIT, id: 'HIITwork002' }]);
+    await goto(page, 'settings'); await page.waitForSelector('#q-tidy');
+    await page.click('#q-tidy');
+    await page.waitForSelector('.toast:has-text("Removed")');
+    const left = await U(page, () => ({ ids: Object.keys(window.__unfurl.state.videos), rejected: Object.keys(window.__unfurl.state.rejected) }));
+    ok(left.ids.includes(GOOD.id) && !left.ids.includes(HIIT.id) && !left.ids.includes(VLOG.id) && !left.ids.includes('HIITwork002'), 'the held-back ones are gone, the good one stays');
+    ok(left.rejected.includes(HIIT.id), 'and they are remembered by id so they are not fetched again');
+    ok(left.ids.filter((i) => i.startsWith('TEST') || i.length === 11).length > 5, 'the starter shelf is untouched');
+  });
+
+  await step('blocking a channel takes its stored videos with it (not the ones in your library) and says how many', async () => {
+    const ch = { channel: 'Doomed Yoga', channelId: 'UC' + 'd'.repeat(22) };
+    await inject([{ ...GOOD, id: 'DOOMdoom0001', ...ch }, { ...GOOD, id: 'DOOMdoom0002', ...ch }, { ...GOOD, id: 'DOOMdoom0003', ...ch }]);
+    await U(page, () => { window.__unfurl.state.library.DOOMdoom0003 = { addedAt: Date.now(), tags: [], note: '' }; });
+    await goto(page, 'today'); await waitFeatured(page);
+    await U(page, (id) => window.__unfurl.play(id), 'DOOMdoom0001');
+    await page.waitForSelector('details[data-menu=block] summary');
+    await page.click('details[data-menu=block] summary');
+    await page.click('details[data-menu=block] [data-block=channel]');
+    await page.waitForSelector('.toast:has-text("removed from storage")');
+    const left = await U(page, () => Object.keys(window.__unfurl.state.videos).filter((i) => i.startsWith('DOOM')));
+    eq(left, ['DOOMdoom0003'], 'only the one in your library is left');
+  });
+
+  await page.context_.close();
+  server.stop();
+}
+
 // ------------------------------------------------------------------ report
 
 await browser.close();

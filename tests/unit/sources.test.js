@@ -6,6 +6,7 @@ import { fakeFetch, fault, VIDEOS, chId, uploadsOf, handleOf, PLAYLIST_ID, PLAYL
 
 const client = (o = {}) => new YouTubeClient({ key: 'k', base: 'http://fake.local/youtube/v3', fetchFn: fakeFetch, ...o });
 const reset = () => { fault.quota = false; fault.commentsOff = new Set(); fault.calls.length = 0; };
+const everything = () => { const s = freshState(); s.prefs.minScore = 0; return s; };   // (the quality filter off: these tests are about reading and paging a channel)
 const TINY = 'Tiny Yoga Room';
 const tinyIds = VIDEOS.filter((v) => v.channel === TINY).map((v) => v.id);
 
@@ -30,7 +31,7 @@ test('parseSourceInput recognises videos, playlists, channels, handles and plain
 test('importing a teacher by channel id fetches their whole upload history, newest first, cheaply', async () => {
   reset();
   let spent = 0;
-  const res = await importSource({ client: client({ onSpend: (u) => { spent += u; } }), input: chId(TINY), state: freshState() });
+  const res = await importSource({ client: client({ onSpend: (u) => { spent += u; } }), input: chId(TINY), state: everything() });
   assert.equal(res.type, 'channel');
   assert.equal(res.title, TINY);
   assert.deepEqual(new Set(res.records.map((r) => r.id)), new Set(tinyIds));
@@ -56,7 +57,7 @@ test('long catalogues are paginated and capped by maxVideos', async () => {
   const big = 'Big Channel Yoga';
   const all = VIDEOS.filter((v) => v.channel === big).length;
   assert.ok(all > 8, 'fixture needs more than one page');
-  const full = await importSource({ client: client(), input: chId(big), state: freshState(), maxVideos: 200 });
+  const full = await importSource({ client: client(), input: chId(big), state: everything(), maxVideos: 200 });
   assert.equal(full.records.length + full.skipped, all);
   const capped = await importSource({ client: client(), input: chId(big), state: freshState(), maxVideos: 10 });
   assert.ok(capped.records.length + capped.skipped <= 10);

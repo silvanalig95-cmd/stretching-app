@@ -7,7 +7,7 @@ import {
   YouTubeClient, discover, verifyVideos, readCommentsFor, needsComments, spendQuota, quotaUsed, estimateRunCost, effortFor, parseSourceInput, importSource, refreshFollowed,
   fetchOEmbed, KeyError, QuotaError, DAILY_QUOTA, PROXY_BASE,
 } from './youtube.js';
-import { buildModel, rankCandidates, pickRoutine, seededRng, localDate, mulberry32, neglectedAreas, composeCombos } from './model.js';
+import { buildModel, rankCandidates, pickRoutine, seededRng, localDate, mulberry32, neglectedAreas, composeCombos, scoring } from './model.js';
 import { applyDiscovery, addManualVideo, addAnalyzedVideo, importRecords, followChannel, setStyleFix } from './state.js';
 import { attachComments, analyzeVideoText, attachTranscript, cleanTranscript, reanalyze } from './analyze.js';
 import { buildReport } from './report.js';
@@ -141,6 +141,7 @@ export function rankNow() {
   ui.ranked = rankCandidates({
     videos: Object.values(state.videos), filters: ui.filters, model, textScores, libraryIds: libraryIds(), collectionIds: sourceCollection(ui.filters),
     trusted: state.prefs.trusted, blocked: state.blocked, blockedChannels: state.blockedChannels, favoriteChannels: state.favoriteChannels, teacherVoices: state.teacherVoices, myTeachers: state.myTeachers, adventure: state.prefs.adventure,
+    minScore: state.prefs.minScore, wantedKinds: state.prefs.wantedKinds,
   });
   return ui.ranked;
 }
@@ -226,7 +227,7 @@ export async function findRoutine({ web = ctx.state.prefs.searchWeb } = {}) {
       ui.foundIds = new Set(res.records.filter((r) => !before.has(r.id)).map((r) => r.id));
       ui.report = res.report;
       const r = res.report;
-      say(`Done: looked at ${r.examined} videos over ${r.rounds} round${r.rounds > 1 ? 's' : ''} (${r.strong} strong fit${r.strong === 1 ? '' : 's'}${r.stopped === 'enough' ? ', so I stopped early' : r.stopped === 'budget' ? ', stopped at the budget' : ''}); ${ui.foundIds.size} are new to you${r.newChannels ? ` from ${r.newChannels} channels` : ''}; read ${r.commentsRead} viewer comments; used ${r.spent} units.`);
+      say(`Done: looked at ${r.examined} videos over ${r.rounds} round${r.rounds > 1 ? 's' : ''} (${r.strong} strong fit${r.strong === 1 ? '' : 's'}${r.stopped === 'enough' ? ', so I stopped early' : r.stopped === 'budget' ? ', stopped at the budget' : ''}); ${ui.foundIds.size} are new to you${r.filtered ? ` (${r.filtered} more were left out by your quality filter: not a good routine of a kind you want, or from a channel you blocked)` : ''}${r.newChannels ? ` from ${r.newChannels} channels` : ''}; read ${r.commentsRead} viewer comments; used ${r.spent} units.`);
       for (const w of r.warnings) say(`⚠ ${w}`);
     } catch (e) {
       say(`⚠ ${e.message}`);
@@ -403,7 +404,8 @@ export async function readMissingComments({ max = 300, keep = 20, onlyLibrary = 
   const api = client();
   if (!api) throw new Error('Reading comments needs a YouTube key (Settings), or the server’s shared one.');
   const { state } = ctx;
-  const ids = onlyLibrary ? Object.keys(state.library).filter((id) => state.videos[id]) : Object.keys(state.videos);
+  const sc = scoring(state);
+  const ids = (onlyLibrary ? Object.keys(state.library).filter((id) => state.videos[id]) : Object.keys(state.videos)).filter((id) => sc.verdict({ ...state.videos[id], id }).ok);   // (no units are spent on videos the quality filter turns away)
   const res = await readCommentsFor({ client: api, state, ids, max, budget: quotaInfo().left - Math.max(20, keep), priority: new Set(Object.keys(state.library)), progress });
   if (res.read) { ctx.store.save(); ctx.hooks.renderResults?.(); }
   return res;
@@ -412,7 +414,7 @@ export async function readMissingComments({ max = 300, keep = 20, onlyLibrary = 
 export async function importInputs(text, { toLibrary = false, follow = false, maxVideos = undefined, keep = 20, progress = () => {} } = {}) {
   const { state } = ctx;
   const items = splitInputs(text);
-  const out = { videos: 0, imported: 0, followed: [], names: [], channels: [], problems: [], commentsRead: 0 };
+  const out = { videos: 0, imported: 0, filtered: 0, followed: [], names: [], channels: [], problems: [], commentsRead: 0 };
   if (!items.length) { out.problems.push('Nothing to add yet. Paste a YouTube link, playlist, or teacher.'); return out; }
   const api = client();
   const classified = items.map((i) => ({ raw: i, ...parseSourceInput(i) }));
@@ -446,16 +448,16 @@ export async function importInputs(text, { toLibrary = false, follow = false, ma
     if (!api) { out.problems.push(`“${c.raw}” needs a YouTube key (Settings) to import.`); continue; }
     try {
       const res = await importSource({ client: api, input: c, state, progress, ...(maxVideos ? { maxVideos } : {}) });
-      importRecords(state, res.records, { toLibrary });
+      importRecords(state, res.records, { toLibrary, rejected: res.rejected });
       Object.assign(state.channels, res.channels);
-      out.imported += res.records.length; out.names.push(res.title);
+      out.imported += res.records.length; out.filtered += res.filtered ?? 0; out.names.push(res.title);
       if (res.channel) out.channels.push({ id: res.channel.id, name: res.channel.name });
       // Always read what viewers say about what was just imported: that is where the muscle evidence comes from.
       const cr = await readCommentsFor({ client: api, state, ids: res.records.map((r) => r.id), max: IMPORT_COMMENTS_MAX, budget: quotaInfo().left - Math.max(20, keep), priority: libraryIds(), progress });
       out.commentsRead += cr.read;
       if (cr.stopped === 'quota' || cr.stopped === 'budget') out.problems.push(`Today’s YouTube allowance ran out after reading comments on ${cr.read} videos; “Read missing comments” in the Library finishes the rest tomorrow (${cr.remaining} left).`);
       else if (cr.stopped === 'cap') out.problems.push(`Read comments on ${cr.read} videos; ${cr.remaining} more are waiting (“Read missing comments” in the Library).`);
-      if (!res.records.length) out.problems.push(`“${res.title || c.raw}” had no usable videos (too short, live, or not embeddable).`);
+      if (!res.records.length) out.problems.push(res.filtered ? `“${res.title || c.raw}”: none of its ${res.filtered} videos passes your quality filter (Settings → Quality filter).` : `“${res.title || c.raw}” had no usable videos (too short, live, or not embeddable).`);
       if (follow && res.channel) { followChannel(state, { channelId: res.channel.id, name: res.channel.name }); out.followed.push(res.channel.name); }
     } catch (e) { out.problems.push(e.message); }
   }
@@ -467,13 +469,13 @@ export async function refreshFollowedNow(progress = () => {}, { only = null } = 
   const api = client();
   if (!api) throw new Error('Add a YouTube key in Settings first.');
   const res = await refreshFollowed({ client: api, state: ctx.state, progress, only });
-  const added = importRecords(ctx.state, res.records);
+  const added = importRecords(ctx.state, res.records, { rejected: res.rejected });
   for (const u of res.updated) {
     const f = ctx.state.following.find((x) => x.channelId === u.channelId);
     if (f) Object.assign(f, { uploads: u.uploads, lastChecked: u.lastChecked });
   }
   ctx.store.save();
-  return { added, checked: res.updated.length, records: res.records };
+  return { added, checked: res.updated.length, records: res.records, filtered: res.filtered ?? 0 };
 }
 
 /**
@@ -523,6 +525,7 @@ export function buildCombos() {
   const cands = rankCandidates({
     videos: Object.values(state.videos), filters: { ...f, minMin: 3, maxMin: hi, terms: [] }, model, libraryIds: libraryIds(), collectionIds: sourceCollection(f),
     trusted: state.prefs.trusted, blocked: state.blocked, blockedChannels: state.blockedChannels, favoriteChannels: state.favoriteChannels, teacherVoices: state.teacherVoices, myTeachers: state.myTeachers, adventure: state.prefs.adventure,
+    minScore: state.prefs.minScore, wantedKinds: state.prefs.wantedKinds,
   });
   ui.combos = { ...composeCombos(cands, f, { minTotal: f.minMin ?? 10, maxTotal: hi }), key: comboKey(f) };
   return ui.combos;

@@ -13,7 +13,8 @@ import { analyzeVideoText, reanalyze, ANALYSIS_VERSION } from './analyze.js';
 import { VOICES } from './teacher.js';
 import { mergeVideo } from './youtube.js';
 import { STYLE_BY_ID } from './style.js';
-import { localDate, channelKey, channelBlocker, channelMatcher } from './model.js';
+import { localDate, channelKey, channelBlocker, channelMatcher, scoring } from './model.js';
+import { DEFAULT_KINDS, DEFAULT_MIN_SCORE, rejectedRecently } from './score.js';
 import { APP_NAME } from './brand.js';
 import { normName } from './channel.js';
 
@@ -31,6 +32,8 @@ export const DEFAULT_PREFS = {
   enrichTop: 3,        // read comments for this many top picks that haven't been read yet
   showSpecific: false, // show the specific muscle chips (lower abs, psoas, knees...) in the pickers
   voice: '',           // a standing wish: 'female' or 'male' teacher ('' = no preference)
+  minScore: DEFAULT_MIN_SCORE,      // the quality filter: videos you did not choose yourself that score lower than this (0-100) are neither stored nor shown (js/score.js)
+  wantedKinds: [...DEFAULT_KINDS],  // which kinds of routine count for that score: yoga, stretch, pilates, mobility, rolling, rehab, taichi, meditation, barre, strength
   bestQuality: true,   // ask YouTube for the highest picture quality when a video plays (it may not obey; see js/player.js)
 };
 
@@ -57,6 +60,7 @@ export function emptyState() {
     videos: {},      // id -> video record (metadata + raw text/comments sample + derived profile)
     channels: {},    // channelId -> {id, name, subscribers}
     queryLog: {},    // normalized query -> {count, order, nextPageToken, lastAt}
+    rejected: {},    // videos the quality filter turned away: id -> [score, day number]. Remembered so they are not fetched and judged again and again (js/state.js rememberRejected)
     quota: { day: '', used: 0 },
   };
 }
@@ -65,7 +69,7 @@ export function emptyState() {
 export function splitState(state) {
   return {
     profile: { app: 'unfurl', schema: SCHEMA, library: state.library, history: state.history, blocked: state.blocked, blockedChannels: state.blockedChannels, favoriteChannels: state.favoriteChannels, teacherVoices: state.teacherVoices, myTeachers: state.myTeachers, teacherChannels: state.teacherChannels, collections: state.collections, styleFixes: state.styleFixes, following: state.following, savedSearches: state.savedSearches, prefs: state.prefs },
-    index: { schema: SCHEMA, analysisVersion: state.analysisVersion, suggestionsVersion: state.suggestionsVersion, videos: state.videos, channels: state.channels, queryLog: state.queryLog, quota: state.quota },
+    index: { schema: SCHEMA, analysisVersion: state.analysisVersion, suggestionsVersion: state.suggestionsVersion, videos: state.videos, channels: state.channels, queryLog: state.queryLog, rejected: state.rejected, quota: state.quota },
   };
 }
 
@@ -172,6 +176,7 @@ export function loadState({ profile = null, index = null, legacy = null } = {}) 
     if (isObj(ix.videos)) s.videos = ix.videos;
     if (isObj(ix.channels)) s.channels = ix.channels;
     if (isObj(ix.queryLog)) s.queryLog = ix.queryLog;
+    if (isObj(ix.rejected)) s.rejected = Object.fromEntries(Object.entries(ix.rejected).filter(([k, v]) => /^[\w-]{11}$/.test(k) && Array.isArray(v) && Number.isFinite(v[0]) && Number.isFinite(v[1])).slice(-MAX_REJECTED));
     if (isObj(ix.quota)) s.quota = ix.quota;
     s.suggestionsVersion = ix.suggestionsVersion ?? 0;
     s.analysisVersion = ix.analysisVersion ?? 1;
@@ -388,21 +393,67 @@ export function applyDiscovery(state, result) {
     if (isNew && state.prefs.autoLibrary) addToLibrary(state, r.id);
   }
   Object.assign(state.channels, result.channels);
+  rememberRejected(state, result.rejected);
   for (const [k, u] of Object.entries(result.queryUpdates)) state.queryLog[k] = { ...state.queryLog[k], ...u };
   trimIndex(state);
   return added;
 }
 
-/** Past the cap, forget the least valuable discovered videos (never your library, history, or suggestions). */
+export const MAX_REJECTED = 3000;
+const today = () => Math.floor(Date.now() / 864e5);
+const withId = (id, v) => (v.id === id ? v : { ...v, id });   // the key is the truth about which video a record is
+
+/** Remember videos the quality filter turned away ({id: score}), so the next search or sweep does not fetch and judge them again. */
+export function rememberRejected(state, scores = {}) {
+  for (const [id, score] of Object.entries(scores)) if (id in state.rejected) { delete state.rejected[id]; state.rejected[id] = [score, today()]; } else state.rejected[id] = [score, today()];
+  trimRejected(state);
+}
+export function trimRejected(state) {
+  const ids = Object.keys(state.rejected);
+  for (const id of ids.slice(0, Math.max(0, ids.length - MAX_REJECTED))) delete state.rejected[id];   // (insertion order: the oldest go first)
+}
+/** Was this id turned away recently, and is it still below what you ask for? Then it is not worth another look. */
+export function isRejected(state, id, min = state.prefs.minScore ?? DEFAULT_MIN_SCORE) {
+  return rejectedRecently(state.rejected?.[id], min, today());
+}
+
+/**
+ * Past the cap, forget the lowest-scoring discovered videos first (never your library, history, suggestions, or videos you picked by hand).
+ * Before this it forgot whatever had the worst like ratio, which has little to do with whether it is a good routine for you.
+ */
 export function trimIndex(state, max = MAX_VIDEOS) {
   const ids = Object.keys(state.videos);
   if (ids.length <= max) return;
-  const keep = new Set([...Object.keys(state.library), ...state.history.map((h) => h.videoId)]);
-  const droppable = ids.filter((id) => !keep.has(id) && state.videos[id].source !== 'suggestion').sort((a, b) => {
-    const va = state.videos[a], vb = state.videos[b];
-    return (va.likes ?? 0) / Math.max(1, va.views ?? 1) - (vb.likes ?? 0) / Math.max(1, vb.views ?? 1);
-  });
-  for (const id of droppable.slice(0, ids.length - max)) delete state.videos[id];
+  const sc = scoring(state);
+  const droppable = ids.filter((id) => !sc.exempt(withId(id, state.videos[id]))).map((id) => [id, sc.verdict(withId(id, state.videos[id])).score]).sort((a, b) => a[1] - b[1]);
+  for (const [id] of droppable.slice(0, ids.length - max)) delete state.videos[id];
+}
+
+/**
+ * Take out of the index the discovered videos that no longer pass your filter, or whose channel you blocked. Library videos, anything you did,
+ * hand-picked links and the starter shelf are never touched.
+ * @returns {{removed:number, blocked:number, lowScore:number}}
+ */
+export function tidyIndex(state) {
+  const sc = scoring(state);
+  let blocked = 0, lowScore = 0;
+  for (const [id, v] of Object.entries(state.videos)) {
+    if (sc.exempt(withId(id, v))) continue;
+    const verdict = sc.verdict(withId(id, v));
+    if (verdict.ok) continue;
+    if (verdict.reason === 'score') { lowScore++; rememberRejected(state, { [id]: verdict.score }); } else blocked++;
+    delete state.videos[id];
+  }
+  return { removed: blocked + lowScore, blocked, lowScore };
+}
+
+/** After blocking a channel: its stored videos go too (except ones in your library or that you did). Returns how many. */
+export function purgeChannelVideos(state, entry) {
+  const sc = scoring(state);
+  const is = channelMatcher([entry]);
+  let n = 0;
+  for (const [id, v] of Object.entries(state.videos)) if (is(v) && !sc.exempt(withId(id, v))) { delete state.videos[id]; n++; }
+  return n;
 }
 
 /** Add a hand-picked video (pasted link) to the index AND your library. */
@@ -424,8 +475,9 @@ export function addAnalyzedVideo(state, video, { toLibrary = true } = {}) {
   return merged;
 }
 
-export function importRecords(state, records, { toLibrary = false } = {}) {
+export function importRecords(state, records, { toLibrary = false, rejected = null } = {}) {
   let added = 0;
+  if (rejected) rememberRejected(state, rejected);
   for (const r of records) {
     if (!state.videos[r.id]) added++;
     state.videos[r.id] = mergeVideo(state.videos[r.id], r);
@@ -657,6 +709,8 @@ export function mergeImport(state, incoming) {
   for (const f of inc.following) followChannel(state, f);
   for (const x of inc.savedSearches) if (!state.savedSearches.some((y) => y.name.toLowerCase() === x.name.toLowerCase())) state.savedSearches.push(x);
   for (const [k, q] of Object.entries(inc.queryLog)) if (!state.queryLog[k] || (q.count ?? 0) > (state.queryLog[k].count ?? 0)) state.queryLog[k] = q;
+  for (const [id, r] of Object.entries(inc.rejected ?? {})) if (!(id in state.rejected) && !(id in state.videos)) state.rejected[id] = r;
+  trimRejected(state);
   ensureStubs(state);
   refreshAllMine(state);   // notes that came with the backup count too
   return state;

@@ -7,6 +7,7 @@ import { exportData, mergeImport, reindexAll, SCHEMA, unfollowChannel, unblockVi
 import { voiceText } from '../teacher.js';
 import { aiPanel } from './settings-ai.js';
 import { sweepPanel } from './settings-sweep.js';
+import { qualityPanel } from './settings-quality.js';
 import { verifyVideos, THOROUGHNESS } from '../youtube.js';
 import { ANALYSIS_VERSION } from '../analyze.js';
 import { parentOf, areaPath } from '../lexicon.js';
@@ -209,6 +210,7 @@ export function mountSettings(root) {
         (() => { const b = h('span', { class: 'bar' }, h('i')); b.firstChild.style.width = `${Math.min(100, (qi.used / qi.limit) * 100)}%`; return b; })())),
 
     aiPanel(),
+    qualityPanel(),
     sweepPanel(),
 
     h('section', { class: 'panel' },

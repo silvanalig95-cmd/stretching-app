@@ -3,7 +3,7 @@
 
 import { h } from '../dom.js';
 import { ctx } from '../ctx.js';
-import { blockVideo, unblockVideo, blockChannel, unblockChannel } from '../state.js';
+import { blockVideo, unblockVideo, blockChannel, unblockChannel, purgeChannelVideos } from '../state.js';
 import { channelBlocker } from '../model.js';
 import { toast } from '../modal.js';
 
@@ -33,7 +33,8 @@ export function blockMenu(video, { onChange = () => {}, label = 'Not for me', cl
       h('p', { class: 'menu-note' }, 'Hide from suggestions:'),
       channelOnly ? null : h('button', { type: 'button', role: 'menuitem', 'data-block': 'video', disabled: videoIsBlocked, onclick: () => {
         details.open = false;
-        blockVideo(state, video.id); ctx.store.save();
+        blockVideo(state, video.id);
+        ctx.store.save();
         undoToast('Won’t suggest this video again.', () => { unblockVideo(state, video.id); onChange(); });
         onChange();
       } }, videoIsBlocked ? 'This video is already hidden' : 'Just this video'),
@@ -43,7 +44,9 @@ export function blockMenu(video, { onChange = () => {}, label = 'Not for me', cl
         if (!entry) return;
         ctx.store.save();
         const n = Object.values(state.videos).filter(channelBlocker([entry])).length;
-        undoToast(`Won’t suggest anything from “${entry.name}” again (${n} video${n === 1 ? '' : 's'} hidden).`, () => { unblockChannel(state, entry.key); onChange(); });
+        const gone = purgeChannelVideos(state, entry);   // its stored videos go too, except the ones in your library or that you did, and it is never searched or imported again
+        ctx.store.save();
+        undoToast(`Won’t suggest anything from “${entry.name}” again (${n} video${n === 1 ? '' : 's'} hidden${gone ? `, ${gone} removed from storage` : ''}).`, () => { unblockChannel(state, entry.key); onChange(); });
         onChange();
       } }, !channelName ? 'The channel isn’t known yet' : channelIsBlocked ? `“${channelName}” is already blocked` : `Everything from “${channelName}”`),
       h('p', { class: 'menu-note small' }, 'You can change your mind under Settings → Hidden videos & channels.')));
