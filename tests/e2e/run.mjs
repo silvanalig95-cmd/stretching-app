@@ -1194,9 +1194,10 @@ if (want(2)) {
     eq(await U(page, () => window.__unfurl.state.prefs.autoLibrary), true);
     await goto(page, 'today');
     const lib0 = await libCount(page);
-    await U(page, () => { window.__unfurl.ui.filters.terms = []; window.__unfurl.ui.filters.areas = [{ id: 'core', mode: 'tight' }]; });   // an area no earlier step searched
+    await U(page, () => { window.__unfurl.ui.filters.terms = []; window.__unfurl.ui.filters.areas = [{ id: 'core', mode: 'tight' }]; window.__unfurl.state.prefs.minScore = 0; });   // an area no earlier step searched (its stand-in videos are core-strength workouts, which the quality filter rightly turns away: this step is about auto-add, so the filter is off here)
     await page.click('#find'); await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 15000 });
-    ok((await libCount(page)) > lib0, `library ${lib0} -> ${await libCount(page)}`);
+    await U(page, () => { window.__unfurl.state.prefs.minScore = 50; });
+    ok((await libCount(page)) > lib0, `library ${lib0} -> ${await libCount(page)}: ${(await U(page, () => window.__unfurl.ui.log)).join(' / ')}`);
     await goto(page, 'settings'); await page.uncheck('#auto-library');
   });
 
@@ -1583,6 +1584,7 @@ if (want(5)) {
   });
 
   await step('opening the app through a name the server refuses shows a clear banner and saves nothing', async () => {
+    await page.evaluate(() => window.__unfurl.store.flush());   // (whatever this page still had to save is on the server before the snapshot below)
     const before = fs.readFileSync(path.join(dataDir, 'profile.json'), 'utf8');
     const other = await chromium.launch({ args: ['--host-resolver-rules=MAP sneaky.example.test 127.0.0.1'] });
     try {
