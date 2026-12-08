@@ -5,7 +5,7 @@
 // So a clear yoga video of middling quality lands around the middle, a loved one from a favourite teacher near the top, a poor one low,
 // and anything that is not that kind of routine at all near zero, whatever its views. Pure functions: no DOM, no network, no state.
 
-import { qualityScore, isHiddenGem } from './analyze.js';
+import { qualityScore, isHiddenGem, likeRatioScore } from './analyze.js';
 import { STYLE_LIST } from './style.js';
 
 /** What can count as "a routine I want", by discipline (the kinds the app tells apart). */
@@ -63,7 +63,10 @@ export function relevance(video, wanted = DEFAULT_KINDS) {
   }
   const area = Math.max(0, ...Object.entries(p.areas ?? {}).filter(([a]) => a !== 'full_body').map(([, s]) => s));
   const corroboration = clamp(area / 0.6 + (p.poses?.length ?? 0) / 4);   // muscles and poses named point the same way
-  let value = clamp(0.9 * w + 0.1 * corroboration);
+  // The style words alone ("stretch", "release") are only hints; with a muscle area named as well ("Neck & Shoulder Stretch") they are a routine.
+  let value = clamp(w + 0.3 * corroboration * Math.min(1, w / 0.4));
+  // A hint with nothing pointing the other way is still most likely a routine ("Full Body Morning Stretch"), just less certain.
+  if (w >= 0.4 && o < 0.25) value = Math.max(value, 0.55 + 0.45 * w);
   if (o > w + 0.15) { value *= 0.45; out.why.push(`looks more like ${KIND_LABEL[out.other]?.toLowerCase() ?? out.other} than what you want`); }
   else if (o > w) value *= 0.8;
   if (NOT_A_ROUTINE.test(`${video.title ?? ''} ${video.channel ?? ''}`)) { value *= 0.3; out.why.push('the title says it is not a routine to follow (music, vlog, reaction ...)'); }
@@ -82,9 +85,11 @@ export function relevance(video, wanted = DEFAULT_KINDS) {
  */
 export function scoreVideo(video, { wanted = DEFAULT_KINDS, trust = 0.5, favorite = false, known = false } = {}) {
   const rel = relevance(video, wanted);
-  const quality = clamp(qualityScore(video, { teacherTrust: favorite ? Math.max(trust, 0.9) : trust }));
-  let score = 100 * rel.value * (0.25 + 0.75 * quality);
+  let quality = clamp(qualityScore(video, { teacherTrust: favorite ? Math.max(trust, 0.9) : trust }));
   const why = [...rel.why];
+  // Many people watched it and hardly any liked it: its views must not make up for that.
+  if ((video.views ?? 0) >= 5000 && video.likes != null && likeRatioScore(video) < 0.15) { quality *= 0.7; why.push('many views but few likes'); }
+  let score = 100 * rel.value * (0.25 + 0.75 * quality);
   const bonus = [];
   if (favorite) bonus.push(['★ a favourite teacher', 10]);
   else if (trust >= 0.7) bonus.push(['a teacher you trust', 6]);

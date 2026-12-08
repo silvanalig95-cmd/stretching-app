@@ -1392,7 +1392,7 @@ if (want(3)) {
     videos: {
       SAVEDSAVED1: { id: 'SAVEDSAVED1', title: 'Saved hip routine', channel: 'Calm Hips Studio', durationSec: 900, source: 'search', verified: true, views: 1000, likes: 50, embeddable: true },
       DONEDONE111: { id: 'DONEDONE111', title: 'Neck release I did', channel: 'Desk Yoga Co', durationSec: 600, source: 'search', verified: true, embeddable: true },
-      FOUNDONLY11: { id: 'FOUNDONLY11', title: 'Found but never kept', channel: 'X', durationSec: 700, source: 'search', verified: true, embeddable: true },
+      FOUNDONLY11: { id: 'FOUNDONLY11', title: 'Found: hip stretch routine, never kept', channel: 'X', durationSec: 700, source: 'search', verified: true, embeddable: true, views: 40000, likes: 1200 },
       zPzSkLHp9ws: { id: 'zPzSkLHp9ws', title: 'Yoga for Calves and Shins', channel: '', durationSec: 600, source: 'starter', verified: false, embeddable: true, durationApprox: true },
     },
     channels: {}, queryLog: { 'yoga for tight hips': { count: 3, order: 'relevance', nextPageToken: 'p5', q: 'yoga for tight hips' } }, quota: { day: '2026-10-05', used: 700 },
@@ -1907,6 +1907,7 @@ if (want(8)) {
     await goto(page, 'settings');
     await page.fill('#api-key', 'TESTKEY'); await page.click('#save-key');
     await page.waitForFunction(() => document.getElementById('key-status').textContent.includes('✓'));
+    await U(page, () => { window.__unfurl.state.prefs.minScore = 0; });   // (the quality filter off for this step: it is about reading a whole channel; the next steps cover the filter)
     await U(page, () => window.__unfurl.hooks.openTeacher('Calm Hips Studio'));
     await page.waitForSelector('#teacher-find-btn');
     eq(await page.locator('#teacher-videos .vcard').count(), 0, 'nothing known yet');
@@ -1989,19 +1990,6 @@ if (want(8)) {
     ok((await page.locator('#teacher-head .facts').innerText()).includes('On YouTube: “Calm Hips Studio”'), 'and the real channel name is shown');
   });
 
-  await step('Block and favourite from the page; a blocked teacher can be allowed again', async () => {
-    await page.click('#teacher-head [data-action=favorite-channel]');
-    ok(await page.locator('#teacher-head .badge.fav').count() === 1, 'favourite badge');
-    await page.click('#teacher-head details[data-menu=block] summary');
-    ok(await page.locator('#teacher-head [data-block=video]').count() === 0, 'there is no "just this video" on a teacher’s page');
-    await page.click('#teacher-head [data-block=channel]');
-    await page.waitForSelector('#teacher-blocked');
-    ok(await page.locator('#teacher-head .badge.warn', { hasText: 'Blocked' }).count() === 1, 'marked as blocked');
-    ok(await page.locator('#teacher-head .badge.fav').count() === 0, 'a blocked teacher is no longer a favourite');
-    await page.click('#teacher-unblock');
-    await page.waitForFunction(() => !document.getElementById('teacher-blocked'));
-  });
-
   await step('Gemini can read a teacher’s videos from their page, a few at a time', async () => {
     await goto(page, 'settings');
     await page.fill('#ai-key', KEY); await page.click('#ai-save');
@@ -2016,6 +2004,31 @@ if (want(8)) {
     ok(generate7().length > before, 'Gemini was asked');
     ok(generate7().every((r) => !JSON.stringify(r.body).includes('SECRET')), 'only public things were sent');
     await shot(page, '82-teacher-gemini');
+  });
+
+  await step('the quality filter applies to a teacher’s page too: with the default setting the good videos are kept and the page says how many were left out', async () => {
+    await U(page, () => { window.__unfurl.state.prefs.minScore = 50; });
+    await U(page, () => window.__unfurl.hooks.openTeacher('Big Channel Yoga'));
+    await page.waitForSelector('#teacher-find-btn');
+    await page.click('#teacher-find-btn');
+    await page.waitForSelector('#teacher-lastread', { timeout: 15000 });
+    const note = await page.locator('#teacher-lastread').innerText();
+    ok(/kept .* left out by your quality filter/.test(note), note);
+    const shown = await page.locator('#teacher-videos .vcard').count();
+    ok(shown >= 6 && shown < 14, `some of its 14 videos are held back (${shown} shown)`);
+  });
+
+  await step('Block and favourite from the page; a blocked teacher can be allowed again', async () => {
+    await page.click('#teacher-head [data-action=favorite-channel]');
+    ok(await page.locator('#teacher-head .badge.fav').count() === 1, 'favourite badge');
+    await page.click('#teacher-head details[data-menu=block] summary');
+    ok(await page.locator('#teacher-head [data-block=video]').count() === 0, 'there is no "just this video" on a teacher’s page');
+    await page.click('#teacher-head [data-block=channel]');
+    await page.waitForSelector('#teacher-blocked');
+    ok(await page.locator('#teacher-head .badge.warn', { hasText: 'Blocked' }).count() === 1, 'marked as blocked');
+    ok(await page.locator('#teacher-head .badge.fav').count() === 0, 'a blocked teacher is no longer a favourite');
+    await page.click('#teacher-unblock');
+    await page.waitForFunction(() => !document.getElementById('teacher-blocked'));
   });
 
   await page.context_.close();

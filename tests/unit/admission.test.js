@@ -82,7 +82,7 @@ test('videos from a blocked channel are never admitted, and neither are videos y
   blockVideo(state2, good1);
   const r2 = await importSource({ client: client(disguise(CHANGES)), input: chId(BIG), state: state2 });
   assert.ok(!r2.records.some((r) => r.id === good1) && r2.records.some((r) => r.id === good2), 'a hidden video stays hidden, its neighbours do not');
-  const quiet = { [obscure]: { title: 'Hip stretch', desc: 'yoga stretch for hips', stats: { viewCount: '150', likeCount: '3' } } };
+  const quiet = { [obscure]: { title: 'Quick yoga stretch', desc: 'yoga stretch', stats: { viewCount: '600', likeCount: '6' } } };
   const plain = await importSource({ client: client(disguise(quiet)), input: chId(BIG), state: freshState() });
   const state3 = freshState(); favoriteChannel(state3, { channel: BIG, channelId: chId(BIG) });
   const fav = await importSource({ client: client(disguise(quiet)), input: chId(BIG), state: state3 });

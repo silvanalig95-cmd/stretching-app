@@ -48,10 +48,10 @@ test('a poor yoga video scores low, a good one high, and little-seen but well li
 });
 
 test('a favourite, trusted or well-known teacher lifts a routine, but never rescues something that is not one', () => {
-  const v = vid('Yoga stretch for hips', { description: 'yoga stretch for hips', views: 80, likes: 5 });
+  const v = vid('Quick yoga stretch', { description: 'yoga stretch', views: 600, likes: 6 });
   const base = scoreVideo(v), fav = scoreVideo(v, { favorite: true }), trusted = scoreVideo(v, { trust: 0.8 }), known = scoreVideo(v, { known: true });
   assert.ok(fav.score > trusted.score && trusted.score > known.score && known.score > base.score, JSON.stringify([base.score, known.score, trusted.score, fav.score]));
-  assert.ok(base.score < DEFAULT_MIN_SCORE && fav.score >= DEFAULT_MIN_SCORE, 'a new video from a favourite teacher is let in');
+  assert.ok(base.score < DEFAULT_MIN_SCORE && fav.score >= DEFAULT_MIN_SCORE, 'a little-watched video from a favourite teacher is let in');
   assert.ok(fav.why.some((w) => /favourite/.test(w)));
   const hiit = vid('30 Min Full Body HIIT Workout', { description: 'burn calories cardio hiit', views: 2e6, likes: 6e4 });
   assert.ok(scoreVideo(hiit, { favorite: true }).score < 15, 'not even from a favourite');

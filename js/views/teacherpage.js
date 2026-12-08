@@ -32,6 +32,7 @@ export function mountTeacherPage(root, nameArg) {
   let busy = false;       // reading from YouTube: buttons are off and the progress line says what is happening
   let pending = null;     // channels YouTube offered for this name, waiting for a pick
   let followBox = true;   // "also follow them" ticked when reading
+  let lastRead = null;    // what the last reading found: {kept, left} (what your quality filter let in, and what it left out)
   const slots = { head: h('div'), find: h('div'), analysis: h('div'), ai: h('div'), controls: h('div'), list: h('div') };
 
   const who = () => resolveTeacher(nameArg, { videos: state.videos, channels: state.channels, following: state.following, myTeachers: state.myTeachers, aliases: state.teacherChannels });
@@ -89,7 +90,8 @@ export function mountTeacherPage(root, nameArg) {
       const out = await importInputs(input, { follow: followBox, maxVideos: max, progress });
       const ch = out.channels[0];
       if (ch && linkTeacherChannel(state, ref.name, ch.id)) store.save();
-      toast(out.imported ? `Read ${out.imported} videos from “${out.names[0] ?? ref.name}”.${out.followed.length ? ' You are following them now.' : ''}` : (out.problems[0] ?? 'Nothing was added.'), out.imported ? 'success' : 'error', 7000);
+      lastRead = { kept: out.imported, left: out.filtered };
+      toast(out.imported ? `Read ${out.imported + out.filtered} videos from “${out.names[0] ?? ref.name}”, kept ${out.imported}${out.filtered ? ` (${out.filtered} left out by your quality filter)` : ''}.${out.followed.length ? ' You are following them now.' : ''}` : (out.problems[0] ?? 'Nothing was added.'), out.imported ? 'success' : 'error', 7000);
       for (const p of out.problems.slice(out.imported ? 0 : 1, 3)) toast(p, 'info', 9000);
       ctx.hooks.renderResults?.();
     } catch (e) { toast(e.message, 'error', 9000); }
@@ -144,7 +146,8 @@ export function mountTeacherPage(root, nameArg) {
                   busy = false; all();
                 }, { title: 'Looks at their latest uploads (about 2 units)' }) : null]) : null,
           !pending && !ref.followed ? h('label', { class: 'check' }, h('input', { type: 'checkbox', id: 'teacher-follow-box', checked: followBox, onchange: (e) => { followBox = e.target.checked; } }), ' Also follow them, so I can check for new uploads later') : null,
-          h('p', { class: 'hint', id: 'teacher-progress', 'aria-live': 'polite' }, busy ? 'Starting…' : (vids.length ? '' : ''))]));
+          lastRead ? h('p', { class: 'hint', id: 'teacher-lastread' }, `Last read: ${lastRead.kept + lastRead.left} videos found, kept ${lastRead.kept}${lastRead.left ? `, ${lastRead.left} left out by your quality filter (Settings → Quality filter)` : ''}.`) : null,
+          h('p', { class: 'hint', id: 'teacher-progress', 'aria-live': 'polite' }, busy ? 'Starting…' : '')]));
   }
 
   // ---------------------------------------------------------------- what they teach
