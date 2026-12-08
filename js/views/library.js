@@ -175,7 +175,7 @@ export function mountLibrary(root) {
     sel('lib-voice', 'Teacher', [['', 'Any'], ['female', 'Female'], ['male', 'Male'], ['unknown', 'Not known yet']], 'voice'),
     sel('lib-len', 'Length', [['', 'Any'], ['short', 'Under 10'], ['mid', '10–20'], ['long', '20–30'], ['xl', '30+']], 'len'),
     sel('lib-status', 'Show', [['', 'Available'], ['new', 'Not done yet'], ['done', 'Done before'], ['blocked', 'Hidden by me'], ['broken', 'Unavailable']], 'status'),
-    sel('lib-sort', 'Sort', [['auto', 'Best match'], ['quality', 'Best quality'], ['fit', 'Best for muscle'], ['helpful', 'Most helpful to me'], ['new', 'Newest added'], ['short', 'Shortest'], ['long', 'Longest']], 'sort'));
+    sel('lib-sort', 'Sort', [['auto', 'Best match'], ['quality', 'Best quality'], ['fit', 'Best for muscle'], ['helpful', 'Most helpful to me'], ['new', 'Newest added (to my library)'], ['short', 'Shortest'], ['long', 'Longest']], 'sort'));
   const interpSlot = h('div', { id: 'interp', 'aria-live': 'polite' });
   const savedSlot = h('div', { id: 'saved-searches' });
   const nameInput = h('input', { type: 'text', id: 'saved-name', maxlength: 40, 'aria-label': 'Name for this search', placeholder: 'Name this search' });
@@ -276,7 +276,8 @@ export function mountLibrary(root) {
     const sortKey = lf.sort === 'auto' ? (relevance ? 'relevance' : picked ? 'collection' : 'quality') : lf.sort;
     const key = {
       collection: (v) => -(picked?.videoIds.indexOf(v.id) ?? 0), relevance: (v) => (relevance?.get(v.id) ?? 0) + 0.12 * qualityScore(v), quality: (v) => qualityScore(v), fit: (v) => v.profile?.areas?.[lf.area] ?? 0, helpful: (v) => helpful(v) ?? -1,
-      new: (v) => v.addedAt ?? 0, short: (v) => -(v.durationSec ?? 1e9), long: (v) => v.durationSec ?? 0,
+      new: (v) => library[v.id]?.addedAt ?? v.addedAt ?? 0,   // when YOU added it to your library (a video the app knew for days before you added it is still the newest); elsewhere, when the app first found it
+      short: (v) => -(v.durationSec ?? 1e9), long: (v) => v.durationSec ?? 0,
     }[sortKey];
     list.sort((a, b) => key(b) - key(a));
     const total = list.length;

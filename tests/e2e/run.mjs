@@ -2164,6 +2164,33 @@ if (want(10)) {
   server.stop();
 }
 
+// ================================================================== World 11: the Library's "Newest added" is the order YOU added videos in
+console.log('\nWorld 11: Library order — "Newest added" means newest in my library');
+if (want(11)) {
+  const server = await startServer();
+  const page = await newPage(browser, server);
+
+  await step('videos the app already knew for a while come first when you add them last', async () => {
+    await goto(page, 'library');
+    // three starter videos are in the index since the very beginning; add them to the library one after the other, newest last
+    const ids = await U(page, () => Object.values(window.__unfurl.state.videos).filter((v) => v.source === 'suggestion').slice(0, 3).map((v) => v.id));
+    eq(ids.length, 3);
+    // make the app's own first-seen times differ from the order they are added in: the first added is the NEWEST on record
+    await U(page, (list) => { list.forEach((id, i) => { window.__unfurl.state.videos[id].addedAt = 3000 - i * 1000; }); }, ids);
+    for (const id of ids) { await U(page, (i) => { window.__unfurl.state.library[i] = { addedAt: Date.now(), tags: [], note: '' }; }, id); await page.waitForTimeout(15); }
+    await U(page, () => window.__unfurl.hooks.navigate('today'));
+    await goto(page, 'library');
+    await page.click('#tab-mine');
+    await page.selectOption('#lib-sort', 'new');
+    const order = await page.locator('#lib-list .row-card[data-video]').evaluateAll((els) => els.map((e) => e.getAttribute('data-video')));
+    eq(order, [...ids].reverse(), 'the one added last is at the top');
+    ok((await page.locator('#lib-sort option:checked').innerText()).includes('my library'), 'the option says what it sorts by');
+  });
+
+  await page.context_.close();
+  server.stop();
+}
+
 // ------------------------------------------------------------------ report
 
 await browser.close();
