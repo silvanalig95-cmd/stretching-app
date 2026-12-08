@@ -972,6 +972,7 @@ console.log('\nWorld 2: with a YouTube key (live search, comments, imports, grow
 if (want(2)) {
   const server = await startServer();
   const page = await newPage(browser, server);
+  await U(page, () => { window.__unfurl.state.prefs.smartSearch = false; });   // (these steps are about what a search does; the smart search, which starts from the collection, has its own world)
 
   await step('Settings: a bad key is rejected with a clear message; a good key is saved to config.json only', async () => {
     await goto(page, 'settings');
@@ -1557,6 +1558,7 @@ if (want(5)) {
   });
 
   await step('web search works with no key of one\'s own, and the browser never sees the server\'s key', async () => {
+    await U(page, () => { window.__unfurl.state.prefs.smartSearch = false; });
     await page.click('.chip.quick:has-text("Tight hips")');
     ok(await page.locator('#web-toggle').isEnabled(), 'web search is available');
     await page.click('#find');
@@ -2066,7 +2068,7 @@ if (want(9)) {
     await page.uncheck('#sweep-ai');
     await page.waitForFunction(() => !document.getElementById('sweep-ai').checked);
     const saved = readJson(dataDir, 'sweep.json').settings;
-    eq(saved, { enabled: true, hoursBefore: 4, reserve: 0, ai: false });
+    eq(saved, { enabled: true, hoursBefore: 4, reserve: 0, ai: false, aiMinutes: 420 });
     eq(fs.statSync(path.join(dataDir, 'sweep.json')).mode & 0o077, 0, 'a private file');
     await page.reload(); await page.waitForSelector('#nav a'); await goto(page, 'settings'); await page.waitForSelector('#sweep-on');
     ok(await page.isChecked('#sweep-on') && (await page.inputValue('#sweep-hours')) === '4', 'still there after a reload');
@@ -2303,6 +2305,185 @@ if (want(12)) {
 
   await page.context_.close();
   server.stop();
+}
+
+// ================================================================== World 13: a search starts from the collection
+console.log('\nWorld 13: a search starts from what is already collected, and asks YouTube only for what is missing');
+if (want(13)) {
+  const server = await startServer();
+  const page = await newPage(browser, server);
+  const searches = () => page.apiCalls.filter((c) => c === 'search').length;
+  const inject = (list) => U(page, async (items) => {
+    const { analyzeVideoText } = await import('/js/analyze.js');
+    for (const it of items) {
+      const v = { id: it.id, title: it.title, channel: it.channel ?? 'Some Channel', channelId: it.channelId, description: it.description ?? '', tags: [], durationSec: it.durationSec ?? 1800, views: it.views ?? 120000, likes: it.likes ?? 4200, verified: true, embeddable: true, source: 'search', addedAt: Date.now() };
+      window.__unfurl.state.videos[v.id] = { ...v, profile: analyzeVideoText(v) };
+    }
+    window.__unfurl.store.save();
+  }, list);
+  const hips = Array.from({ length: 16 }, (_, i) => ({ id: `HIPhip${String(i).padStart(5, '0')}`, title: `${20 + i} Min Yoga for Tight Hips and Hip Flexors #${i}`, description: 'hip flexors pigeon pose low lunge', channel: `Hip Teacher ${i % 4}`, channelId: 'UC' + String(i % 4).repeat(22) }));
+
+  await step('with a key and a collection that already covers the request, Find does not touch YouTube, says so, and offers to search anyway', async () => {
+    await goto(page, 'settings');
+    await page.fill('#api-key', 'TESTKEY'); await page.click('#save-key');
+    await page.waitForFunction(() => document.getElementById('key-status').textContent.includes('✓'));
+    await inject(hips);
+    await U(page, () => { window.__unfurl.state.prefs.enrichTop = 0; });   // (the injected videos are not in the fake YouTube: do not ask it for their comments)
+    await goto(page, 'today'); await waitFeatured(page);
+    ok(await page.isChecked('#smart-toggle'), 'on by default');
+    await page.click('.chip.area:has-text("Hip flexors")');
+    const before = searches();
+    await page.click('#find');
+    await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 15000 });
+    eq(searches(), before, 'no YouTube search was made');
+    const log = await page.locator('#log-slot').innerText();
+    ok(/already holds \d+ strong fits/.test(log) && /no units spent/.test(log), log);
+    ok(await page.locator('#search-more').count() === 1, 'and it offers "Search YouTube too"');
+    const featured = await U(page, () => window.__unfurl.state.videos[window.__unfurl.ui.featuredId]?.title);
+    ok(/Hip/.test(featured), `the video comes from the collection: ${featured}`);
+    await shot(page, '97-collection-first');
+  });
+
+  await step('"Search YouTube too" does search, once, and adds what it finds', async () => {
+    const before = searches();
+    await page.click('#search-more');
+    await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 20000 });
+    ok(searches() > before, 'YouTube was searched');
+    ok(await page.locator('#search-more').count() === 0, 'the button is gone once it has searched');
+  });
+
+  await step('a request the collection does not cover is searched properly', async () => {
+    await page.click('.chip.area:has-text("Hip flexors")');   // off again
+    await page.click('.chip.area:has-text("Calves")');
+    const before = searches();
+    await page.click('#find');
+    await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 20000 });
+    ok(searches() > before, 'a full search was made');
+    ok(/searching YouTube properly/.test(await page.locator('#log-slot').textContent()), await page.locator('#log-slot').textContent());
+  });
+
+  await step('with the smart search switched off it searches every time, as before', async () => {
+    await page.click('.chip.area:has-text("Calves")');   // off
+    await page.click('.chip.area:has-text("Hip flexors")');
+    await page.uncheck('#smart-toggle');
+    const before = searches();
+    await page.click('#find');
+    await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 20000 });
+    ok(searches() > before, 'searched although the collection covers it');
+    ok(await page.locator('#search-more').count() === 0);
+  });
+
+  await page.context_.close();
+  server.stop();
+}
+
+// ================================================================== World 14: Gemini has its own day
+console.log('\nWorld 14: Gemini has its own day — the sweep watches and reads with its minutes, finds videos, and the deeper reading shows');
+if (want(14)) {
+  const KEY = 'AIzaSy-E2E-ONLY-0123456789abcdefWXYZ00';   // not a real key
+  const yt = await fakeYouTubeServer();
+  const fromFake = VIDEOS.filter((v) => v.topic === 'hips').slice(0, 2);
+  const READING = { summary: 'A slow yin class with long holds.', isRoutine: true, intensity: 2, kind: { id: 'yin', confidence: 0.9, evidence: ['long floor holds'] }, level: 'beginner', pace: 'slow', props: ['bolster'], areas: { hip_flexors: 0.9, glutes: 0.6 },
+    teaching: { clarity: 0.85, voice: 'calm', talkative: true }, bestFor: ['desk workers with tight hips'], notFor: ['a sore knee'], cues: ['let the weight sink'],
+    sections: [{ t: '0:00', label: 'Intro', cue: 'settle in' }, { t: '2:00', label: 'Low lunge' }, { t: '5:00', label: 'Pigeon pose' }, { t: '9:00', label: 'Child pose' }], cautions: [] };
+  const FOUND = [...fromFake.map((v) => ({ title: v.title, channel: v.channel, url: `https://www.youtube.com/watch?v=${v.id}`, why: 'fits' })), { title: 'Made up', channel: 'Nobody', url: 'https://www.youtube.com/watch?v=NOSUCHVID01', why: 'invented' }];
+  // (the order of Gemini's requests in a run is not fixed, so each is answered by what it is: a web search finds videos, anything else is a reading)
+  const gem = await fakeGemini({ keys: [KEY], answer: ({ body }) => (/google_search/.test(JSON.stringify(body)) ? { text: JSON.stringify(FOUND) } : { text: JSON.stringify(READING) }) });
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'unfurl-e2e-geminiday-'));
+  const server = await startServer({ dataDir, env: { UNFURL_YT_UPSTREAM: yt.url, UNFURL_GEMINI_BASE: gem.url, UNFURL_SWEEP_TICK: '1', UNFURL_SWEEP_IDLE: '0', UNFURL_SWEEP_NOW: '2026-10-17T12:00:00' } });
+  const page = await newPage(browser, server);
+  const generate = () => gem.seen.filter((r) => r.method === 'POST' && /:generateContent$/.test(r.path));
+  const mine = VIDEOS.filter((v) => v.topic === 'calves').slice(0, 2);
+  let watchedMin = 0;
+
+  await step('with both keys saved and two long videos in the library, the sweep panel has Gemini’s own minutes, separate from YouTube’s reserve', async () => {
+    await goto(page, 'settings');
+    await page.fill('#api-key', 'TESTKEY'); await page.click('#save-key');
+    await page.waitForFunction(() => document.getElementById('key-status').textContent.includes('✓'));
+    await page.fill('#ai-key', KEY); await page.click('#ai-save'); await page.waitForSelector('#ai-own');
+    await U(page, async (rows) => {
+      const { analyzeVideoText } = await import('/js/analyze.js');
+      const { state } = window.__unfurl;
+      state.prefs.minScore = 0; state.prefs.enrichTop = 0;
+      for (const r of rows) {
+        const v = { id: r.id, title: r.title, channel: r.channel, channelId: r.channelId, description: 'calf stretch and ankle mobility', tags: [], durationSec: 1500, views: 90000, likes: 3500, verified: true, embeddable: true, source: 'search', comments: [{ t: 'my calves feel loose' }] };
+        state.videos[v.id] = { ...v, profile: analyzeVideoText(v) };
+        state.library[v.id] = { addedAt: Date.now(), tags: [], note: '', snapshot: {} };
+      }
+      window.__unfurl.store.save();
+    }, mine.map((v) => ({ id: v.id, title: v.title, channel: v.channel, channelId: v.channelId })));
+    await page.waitForTimeout(800);
+    await page.reload(); await page.waitForSelector('#nav a');
+    await goto(page, 'settings'); await page.waitForSelector('#sweep-ai-minutes');
+    eq(await page.inputValue('#sweep-ai-minutes'), '420', 'seven of Google’s eight free hours by default');
+    ok((await page.locator('#sweep-ai-today').innerText()).startsWith('Gemini today:'), await page.locator('#sweep-ai-today').innerText());
+    await page.fill('#sweep-ai-minutes', '40'); await page.press('#sweep-ai-minutes', 'Tab');
+    await page.waitForFunction(() => document.getElementById('sweep-ai-minutes').value === '40' && /of 40 minutes/.test(document.getElementById('sweep-ai-today').textContent));
+    await page.fill('#sweep-reserve', '9000'); await page.press('#sweep-reserve', 'Tab');
+    await page.waitForFunction(() => document.getElementById('sweep-reserve').value === '9000');
+    eq(readJson(dataDir, 'sweep.json').settings.aiMinutes, 40, 'kept on the server');
+    await page.uncheck('#sweep-ai'); await page.waitForFunction(() => document.getElementById('sweep-ai-minutes').disabled);
+    await page.check('#sweep-ai'); await page.waitForFunction(() => !document.getElementById('sweep-ai-minutes').disabled);
+  });
+
+  await step('"Run it now": Gemini watches the video that fits its minutes, reads the other text, finds videos, and the report says how much it used', async () => {
+    const before = generate().length;
+    await page.click('#sweep-run');
+    await page.waitForFunction(() => { const e = document.getElementById('sweep-summary'); return e && /Gemini requests/.test(e.textContent); }, null, { timeout: 90000 });
+    const sum = await page.locator('#sweep-summary').innerText();
+    const mins = Number(sum.match(/\d+ Gemini requests, (\d+) min of video/)?.[1]);
+    ok(mins >= 25 && mins <= 40, `it watched at least the library video and never more than the 40 minutes it was given: ${sum}`);
+    watchedMin = mins;
+    const sent = generate().slice(before);
+    const watched = sent.filter((r) => JSON.stringify(r.body).includes('file_uri'));
+    ok(watched.length >= 1 && watched.length < sent.length, `some videos were watched and others only read (${watched.length} of ${sent.length} requests)`);
+    ok(sent.some((r) => /google_search/.test(JSON.stringify(r.body))), 'Gemini was also asked to search the web for videos');
+    ok(!sent.some((r) => JSON.stringify(r.body).includes(KEY)), 'the key never travels in a request body');
+    ok(await page.locator('#sweep-last details li').count() >= 2, 'the steps are listed');
+    await shot(page, '98-sweep-gemini');
+  });
+
+  await step('after a reload: the day’s use is shown, the readings are kept, a confirmed video was added and the invented one was not', async () => {
+    await page.reload(); await page.waitForSelector('#nav a');
+    await goto(page, 'settings'); await page.waitForSelector('#sweep-ai-today');
+    ok(new RegExp(`Gemini today: \\d+ requests, ${watchedMin} of 40 minutes`).test(await page.locator('#sweep-ai-today').innerText()), await page.locator('#sweep-ai-today').innerText());
+    ok(new RegExp(`Video watched by Gemini today: ${watchedMin} minutes`).test(await page.locator('#ai-watched').innerText()), await page.locator('#ai-watched').innerText());
+    const st = await U(page, () => { const v = Object.values(window.__unfurl.state.videos); return { read: v.filter((x) => x.ai).length, watched: v.filter((x) => x.ai?.mode === 'video').length, deep: v.filter((x) => x.ai?.isRoutine === true && x.ai?.teaching?.clarity).length, made: !!window.__unfurl.state.videos.NOSUCHVID01 }; });
+    ok(st.read >= 2 && st.watched >= 1 && st.deep >= 2, JSON.stringify(st));
+    eq(st.made, false, 'the invented video is nowhere');
+    ok(fromFake.some((v) => v) && (await U(page, (ids) => ids.some((i) => !!window.__unfurl.state.videos[i]), fromFake.map((v) => v.id))), 'a video Gemini suggested and YouTube confirmed is there');
+    eq(await U(page, () => Object.keys(window.__unfurl.state.library).length), 2, 'nothing was added to your library by itself');
+  });
+
+  await step('the deeper reading shows on the video’s page: how it is taught, who it suits, what is said', async () => {
+    const id = await U(page, () => Object.values(window.__unfurl.state.videos).find((v) => v.ai?.mode === 'video').id);
+    await U(page, (i) => window.__unfurl.play(i), id);
+    await page.waitForSelector('#ai-facts', { timeout: 10000 });
+    const text = await page.locator('#ai-facts').innerText();
+    ok(/Yin/.test(text) && /intensity 2 of 5/.test(text) && /explains clearly/.test(text) && /desk workers with tight hips/.test(text) && /a sore knee/.test(text) && /let the weight sink/.test(text), text);
+    await shot(page, '99-gemini-deep-reading');
+  });
+
+  await step('on Today, "Ask Gemini too" appears after a search, asks only for the selection, and adds what YouTube confirms', async () => {
+    await goto(page, 'today'); await waitFeatured(page);
+    await page.click('.chip.area:has-text("Calves")');
+    await page.click('#find');
+    await page.waitForFunction(() => !window.__unfurl.ui.busy, null, { timeout: 30000 });
+    await page.waitForSelector('#ask-gemini-find');
+    const before = generate().length;
+    const known = await U(page, () => Object.keys(window.__unfurl.state.videos).length);
+    await page.click('#ask-gemini-find');
+    await page.waitForFunction(() => /Gemini (suggested|found no)/.test(document.getElementById('log-slot')?.textContent ?? ''), null, { timeout: 30000 });
+    const asked = generate().slice(before).filter((r) => /google_search/.test(JSON.stringify(r.body)));
+    eq(asked.length, 1, 'one web-search request');
+    ok(/Calves|calves|calf/i.test(JSON.stringify(asked[0].body)), 'about what was selected');
+    ok(!JSON.stringify(asked[0].body).includes('SECRET'), 'with nothing of yours in it');
+    ok(await U(page, () => !window.__unfurl.state.videos.NOSUCHVID01), 'the invented video is nowhere');
+    ok((await page.locator('#log-slot').innerText()).includes('did not exist') || (await U(page, () => Object.keys(window.__unfurl.state.videos).length)) >= known, await page.locator('#log-slot').innerText());
+  });
+
+  await page.context_.close();
+  server.stop(); yt.close(); gem.close();
 }
 
 // ------------------------------------------------------------------ report

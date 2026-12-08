@@ -13,10 +13,11 @@ const DEFAULT_MODELS = [
 ];
 
 /**
- * @param {{keys?:string[], models?:object[], pageSize?:number}} [o] keys: the API keys it accepts (default: any)
+ * @param {{keys?:string[], models?:object[], pageSize?:number, answer?:(req:{path:string, body:any})=>object|null|undefined}} [o] keys: the API keys it accepts (default: any);
+ *   answer: decides a reply from the request itself (for runs whose order of requests is not fixed); what it leaves undecided comes from the queue
  * @returns {Promise<{url:string, seen:Array<{method:string,path:string,headers:object,body:any}>, reply:(r:object)=>void, close:()=>void}>}
  */
-export async function fakeGemini({ keys = null, models = DEFAULT_MODELS, pageSize = 100 } = {}) {
+export async function fakeGemini({ keys = null, models = DEFAULT_MODELS, pageSize = 100, answer = null } = {}) {
   const seen = [];
   const queue = [];
   const server = http.createServer((req, res) => {
@@ -35,7 +36,7 @@ export async function fakeGemini({ keys = null, models = DEFAULT_MODELS, pageSiz
       }
       const m = url.pathname.match(/^\/v1beta\/models\/([^/:]+):generateContent$/);
       if (req.method === 'POST' && m) {
-        const r = queue.shift() ?? { text: JSON.stringify({ ok: true }) };
+        const r = (answer && answer({ path: req.url, body })) || queue.shift() || { text: JSON.stringify({ ok: true }) };
         if (r.raw !== undefined) return send(r.status ?? 200, r.raw);
         if ((r.status ?? 200) !== 200) return send(r.status, { error: { code: r.status, message: r.message ?? 'nope', status: r.errorStatus ?? 'ERROR' } });
         if (r.blockReason) return send(200, { promptFeedback: { blockReason: r.blockReason }, usageMetadata: { promptTokenCount: 10 } });

@@ -313,3 +313,25 @@ test('data saved by the short-lived Strength versions is cleaned on load; everyt
   assert.equal(future.readOnly, true);
   assert.equal(future.droppedStrength, false);
 });
+
+test('saved before there was a length preference: the old 10-25 starting range becomes 20-90, a range you chose yourself is kept, and you are told', () => {
+  const old = (prefs) => ({ app: 'unfurl', schema: SCHEMA, library: {}, history: [], blocked: [], prefs });
+  const a = loadState({ profile: old({ minMin: 10, maxMin: 25 }), index: { schema: SCHEMA, videos: {} } });
+  assert.deepEqual([a.state.prefs.minMin, a.state.prefs.maxMin, a.state.prefs.preferMin, a.changed], [20, 90, 20, true]);
+  assert.ok(a.notes.some((n) => /goes up to 90/.test(n)), 'the person is told what changed');
+  const b = loadState({ profile: old({ minMin: 15, maxMin: 40 }), index: { schema: SCHEMA, videos: {} } });
+  assert.deepEqual([b.state.prefs.minMin, b.state.prefs.maxMin, b.state.prefs.preferMin], [15, 40, 20], 'a range you set yourself is never touched');
+  assert.ok(!b.notes.some((n) => /goes up to 90/.test(n)));
+  const c = loadState({ profile: old({ minMin: 10, maxMin: 25, preferMin: 0 }), index: { schema: SCHEMA, videos: {} } });
+  assert.deepEqual([c.state.prefs.minMin, c.state.prefs.maxMin, c.state.prefs.preferMin], [10, 25, 0], 'once the preference exists (even "none"), nothing is migrated again');
+});
+
+test('what Gemini used today (requests and seconds of video) survives a save and a load, and rubbish in the file is made harmless', () => {
+  const st = freshState();
+  st.aiUse = { day: '2026-12-08', calls: 7, watchSec: 5400 };
+  const { profile, index } = splitState(st);
+  assert.deepEqual(loadState({ profile, index }).state.aiUse, { day: '2026-12-08', calls: 7, watchSec: 5400 });
+  const odd = loadState({ profile, index: { ...index, aiUse: { day: '2026-12-08', calls: -4, watchSec: 'lots' } } }).state.aiUse;
+  assert.deepEqual(odd, { day: '2026-12-08', calls: 0, watchSec: 0 });
+  assert.deepEqual(loadState({ profile, index: { ...index, aiUse: 'x' } }).state.aiUse, { day: '', calls: 0, watchSec: 0 }, 'not an object: the empty default');
+});

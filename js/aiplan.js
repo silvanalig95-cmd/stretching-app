@@ -21,17 +21,18 @@ const hasChapters = (v) => (v.profile?.chapters?.length ?? 0) >= 3;
 /**
  * Which videos Gemini should watch next, best first, as many as fit in the minutes and requests that are left.
  * Your own library comes first; after it the discovered videos that score well (`minDiscoveredScore`): "especially the higher quality ones".
- * Within each group, videos with no chapter list come first (a timeline is the most it can add), then the highest score.
+ * Within each group, the length you prefer (or longer) comes first, then videos with no chapter list (a timeline is the most it can add), then the highest score.
  * @param {{videos:object, library:object, blocked?:string[]}} state
  * @param {{scoreOf:(v:object)=>number, maxSec:number, maxCount:number, minDiscoveredScore?:number}} o
  * @returns {{ids:string[], seconds:number}}
  */
-export function planWatch(state, { scoreOf, maxSec, maxCount, minDiscoveredScore = 65 }) {
+export function planWatch(state, { scoreOf, maxSec, maxCount, minDiscoveredScore = 65, preferSec = 0 }) {
   const blocked = new Set(state.blocked ?? []);
   const eligible = Object.values(state.videos).filter((v) => !v.ai && !v.broken && v.embeddable !== false && !blocked.has(v.id) && (v.durationSec ?? 0) > 0 && v.durationSec <= MAX_WATCH_SEC && v.profile);
+  const isLong = (v) => (preferSec && v.durationSec >= preferSec ? 1 : 0);   // the length you prefer or longer first: that is where Gemini's reading is worth most
   const rows = eligible.map((v) => ({ v, mine: v.id in state.library, score: scoreOf(v) }))
     .filter((r) => r.mine || (r.score >= minDiscoveredScore && r.v.source !== 'suggestion'))
-    .sort((a, b) => (b.mine - a.mine) || (hasChapters(a.v) - hasChapters(b.v)) || (b.score - a.score) || a.v.id.localeCompare(b.v.id));
+    .sort((a, b) => (b.mine - a.mine) || (isLong(b.v) - isLong(a.v)) || (hasChapters(a.v) - hasChapters(b.v)) || (b.score - a.score) || a.v.id.localeCompare(b.v.id));
   const ids = [];
   let seconds = 0;
   for (const { v } of rows) {

@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fakeYouTubeServer } from '../helpers/fake-youtube-server.js';
+import { fakeGemini } from '../helpers/fake-gemini.js';
 import { VIDEOS, chId } from '../helpers/fake-youtube.js';
 import { freshState, addToLibrary, splitState } from '../../js/state.js';
 import { analyzeVideoText } from '../../js/analyze.js';
@@ -78,20 +79,20 @@ test('settings: off by default, validated, kept in a private file, and the windo
   try {
     const st = await s.status();
     assert.equal(st.available, true, st.reason);
-    assert.deepEqual(st.settings, { enabled: false, hoursBefore: 2, reserve: 300, ai: true });
+    assert.deepEqual(st.settings, { enabled: false, hoursBefore: 2, reserve: 300, ai: true, aiMinutes: 420 });
     assert.equal(st.nextRunAt, null, 'off: nothing is planned');
     assert.equal(Date.parse(st.resetAt) - Date.parse(st.startsAt), 2 * 3600 * 1000, 'it starts two hours before YouTube’s day ends');
     assert.ok(Date.parse(st.resetAt) > Date.now() && Date.parse(st.resetAt) - Date.now() <= 24 * 3600 * 1000 + 1000);
-    const on = await s.call({ method: 'PUT', path: '/api/sweep', body: { enabled: true, hoursBefore: 3.5, reserve: 500, ai: false } });
+    const on = await s.call({ method: 'PUT', path: '/api/sweep', body: { enabled: true, hoursBefore: 3.5, reserve: 500, ai: false, aiMinutes: 300 } });
     assert.equal(on.status, 200);
-    assert.deepEqual(on.json.settings, { enabled: true, hoursBefore: 3.5, reserve: 500, ai: false });
+    assert.deepEqual(on.json.settings, { enabled: true, hoursBefore: 3.5, reserve: 500, ai: false, aiMinutes: 300 });
     assert.ok(on.json.nextRunAt, 'on: the next run is shown');
     assert.equal(fs.statSync(path.join(s.dataDir, 'sweep.json')).mode & 0o077, 0, 'private file');
-    for (const bad of [{ hoursBefore: 0 }, { hoursBefore: 13 }, { hoursBefore: 'soon' }, { reserve: -1 }, { reserve: 20000 }, { reserve: 1.5 }, { enabled: 'yes' }, { ai: 1 }, { nonsense: true }]) {
+    for (const bad of [{ hoursBefore: 0 }, { hoursBefore: 13 }, { hoursBefore: 'soon' }, { reserve: -1 }, { reserve: 20000 }, { reserve: 1.5 }, { aiMinutes: -1 }, { aiMinutes: 1441 }, { aiMinutes: 2.5 }, { aiMinutes: '420' }, { enabled: 'yes' }, { ai: 1 }, { nonsense: true }]) {
       assert.equal((await s.call({ method: 'PUT', path: '/api/sweep', body: bad })).status, 400, JSON.stringify(bad));
     }
     assert.equal((await s.call({ method: 'PUT', path: '/api/sweep', body: [] })).status, 400);
-    assert.deepEqual((await s.status()).settings, { enabled: true, hoursBefore: 3.5, reserve: 500, ai: false }, 'bad requests changed nothing');
+    assert.deepEqual((await s.status()).settings, { enabled: true, hoursBefore: 3.5, reserve: 500, ai: false, aiMinutes: 300 }, 'bad requests changed nothing');
     assert.equal((await s.call({ method: 'PUT', path: '/api/sweep', body: { hoursBefore: 2.74 } })).json.settings.hoursBefore, 2.5, 'steps of half an hour');
     assert.equal((await s.call({ path: '/api/sweep', headers: { 'X-Unfurl': '' } })).status, 403, 'like every /api route it needs the app’s header');
   } finally { s.stop(); }
@@ -133,6 +134,35 @@ test('"Run it now": a real run widens and reads the library, spends only what is
     assert.ok(!fs.readFileSync(path.join(dir, 'sweep.json'), 'utf8').includes('TESTKEY'), 'no key in the report');
     assert.equal(fs.readdirSync(dir).filter((f) => f.includes('tmp')).length, 0, 'no stray files');
   } finally { s.stop(); yt.close(); }
+});
+
+const READING = JSON.stringify({ summary: 'Slow hips.', isRoutine: true, kind: { id: 'yoga', confidence: 0.8, evidence: ['long holds'] }, level: 'beginner', pace: 'slow', props: [], areas: { hip_flexors: 0.9 },
+  sections: [{ t: '0:00', label: 'Intro' }, { t: '1:00', label: 'Low lunge' }, { t: '3:00', label: 'Pigeon pose' }], cautions: [] });
+
+test('the night’s Gemini part: it has its own day, so it works when YouTube’s units are all gone, within its minutes, and says what it did', async () => {
+  const yt = await fakeYouTubeServer();
+  const ai = await fakeGemini();
+  for (let i = 0; i < 6; i++) ai.reply({ text: READING });
+  const dir = tmp('sweep-ai');
+  seed(dir, { used: 10000 });   // (not one YouTube unit left)
+  const s = await start({ dataDir: dir, yt, env: { UNFURL_GEMINI_BASE: ai.url, UNFURL_GEMINI_KEY: 'GKEY00000000000000000' } });
+  try {
+    assert.equal((await s.call({ method: 'PUT', path: '/api/sweep', body: { aiMinutes: 15 } })).status, 200);
+    assert.equal((await s.call({ method: 'POST', path: '/api/sweep/run' })).status, 202);
+    const st = await s.finished();
+    assert.equal(st.last.ok, true, JSON.stringify(st.last));
+    const r = st.last.report;
+    assert.deepEqual([r.spent, r.aiRead, r.aiRequests, r.aiMinutes], [0, 3, 3, 10], `no YouTube unit used; Gemini watched the one 10-minute video that fits into 15 minutes and read the other two: ${JSON.stringify(r)}`);
+    assert.match(r.summary, /3 videos read by Gemini/); assert.match(r.summary, /3 Gemini requests, 10 min of video/);
+    const sent = ai.seen.filter((x) => x.method === 'POST');
+    assert.equal(sent.length, 3);
+    assert.equal(sent.filter((x) => JSON.stringify(x.body).includes('file_uri')).length, 1, 'one request carried a video to watch');
+    const idx = read(dir, 'index.json');
+    assert.equal(Object.values(idx.videos).filter((v) => v.ai).length, 3, 'the readings are kept with the videos');
+    assert.deepEqual([idx.aiUse.calls, idx.aiUse.watchSec], [3, 600], 'and the day’s use was written down');
+    assert.ok(!fs.readFileSync(path.join(dir, 'sweep.json'), 'utf8').includes('GKEY'), 'no key in the report');
+    assert.equal(yt.calls.length, 0, 'YouTube was not asked for anything');
+  } finally { s.stop(); yt.close(); ai.close(); }
 });
 
 test('a run in progress says so, and a second one is refused until it is done', async () => {

@@ -15,7 +15,7 @@ import { POSE_BY_ID, AREA_BY_ID, parentOf } from './lexicon.js';
 import { qualityScore, isHiddenGem, explainMatch } from './analyze.js';
 import { channelKey, channelMatcher, channelBlocker, normName } from './channel.js';
 import { voiceResolver, voiceFit, voiceText } from './teacher.js';
-import { scoreVideo, DEFAULT_KINDS, DEFAULT_MIN_SCORE } from './score.js';
+import { scoreVideo, DEFAULT_KINDS, DEFAULT_MIN_SCORE, DEFAULT_PREFER_MIN, SHORT_BAR, lengthFactor, isShort } from './score.js';
 import { CATALOGUE } from '../data/teachers.js';
 
 const clamp = (x, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, x));
@@ -161,17 +161,20 @@ export function scoring(state, model = buildModel(state.history, state.videos)) 
   const wanted = state.prefs?.wantedKinds?.length ? state.prefs.wantedKinds : DEFAULT_KINDS;
   const min = Number.isFinite(state.prefs?.minScore) ? state.prefs.minScore : DEFAULT_MIN_SCORE;
   const trusted = state.prefs?.trusted ?? [];
+  const preferMin = Number.isFinite(state.prefs?.preferMin) ? state.prefs.preferMin : DEFAULT_PREFER_MIN;
   const exempt = (v) => mine.has(v.id) || OWN_SOURCES.has(v.source);
-  const score = (v) => scoreVideo(v, { wanted, trust: teacherTrust(v, model, trusted), favorite: isFav(v), known: KNOWN_TEACHERS.has(normName(v.channel)) });
+  const score = (v) => scoreVideo(v, { wanted, trust: teacherTrust(v, model, trusted), favorite: isFav(v), known: KNOWN_TEACHERS.has(normName(v.channel)), preferMin });
+  const bar = (v) => min + (min > 0 && isShort(v, preferMin) ? SHORT_BAR : 0);   // shorter than you prefer: a higher bar, so only a few of them are kept
   const verdict = (v) => {
     if (hidden.has(v.id)) return { ok: false, reason: 'hidden', score: 0, why: ['you hid this video'] };
     if (channelBlocked(v)) return { ok: false, reason: 'channel', score: 0, why: ['you blocked this channel'] };
     if (!v.profile) return { ok: true, reason: null, score: 0, why: ['not read yet'] };   // (it cannot be judged before it is analysed)
     const s = score(v);
     if (exempt(v)) return { ok: true, reason: null, score: s.score, why: s.why };
-    return { ok: s.score >= min, reason: s.score >= min ? null : 'score', score: s.score, why: s.why };
+    const need = bar(v);
+    return { ok: s.score >= need, reason: s.score >= need ? null : 'score', score: s.score, why: s.why };
   };
-  return { min, wanted, score, verdict, exempt };
+  return { min, wanted, preferMin, score, verdict, exempt, bar };
 }
 
 export function teacherTrust(video, model, trusted = []) {
@@ -239,6 +242,7 @@ export function rankCandidates({
   textScores = null,   // Map id -> 0..1 relevance of the free-text terms the user typed (from the search index)
   libraryIds = null,   // Set of ids in the user's library
   collectionIds = null, // Set of ids in the collection the person picked ("Morning"): nothing else is considered
+  preferMin = 0,        // the shortest length you usually want (minutes): shorter videos rank lower, and need a higher score to be offered
   minScore = 0,         // the quality filter (scoring()): videos you did not choose yourself that score lower than this are not offered at all
   wantedKinds = null,   // which kinds of routine count for that score
 }) {
@@ -257,8 +261,8 @@ export function rankCandidates({
     const mine = inLib || model.doneCount.has(video.id) || OWN_SOURCES.has(video.source);
     let vscore = null;
     if (minScore > 0 || !mine) {   // (the score is cheap; it is shown on the cards, so work it out whenever it could be)
-      vscore = scoreVideo(video, { wanted: wantedKinds?.length ? wantedKinds : DEFAULT_KINDS, trust: teacherTrust(video, model, trusted), favorite: isFavorite(video), known: KNOWN_TEACHERS.has(normName(video.channel)) });
-      if (!mine && vscore.score < minScore) continue;
+      vscore = scoreVideo(video, { wanted: wantedKinds?.length ? wantedKinds : DEFAULT_KINDS, trust: teacherTrust(video, model, trusted), favorite: isFavorite(video), known: KNOWN_TEACHERS.has(normName(video.channel)), preferMin });
+      if (!mine && vscore.score < minScore + (minScore > 0 && isShort(video, preferMin) ? SHORT_BAR : 0)) continue;
     }
     if (filters.source === 'library' && !inLib) continue;
     if (filters.source === 'discovered' && inLib) continue;
@@ -284,6 +288,11 @@ export function rankCandidates({
     const nw = adventure * W.novel;
     let score = (W.match * match + W.quality * quality + W.learned * learned.value + nw * novelty) / (W.match + W.quality + W.learned + nw);
     score *= 0.4 + 0.6 * fit;
+    if (preferMin) {   // a standing wish for longer routines: shorter ones rank lower, but only half as much when they are yours or are exactly the one specific exercise asked for
+      const f = lengthFactor(video.durationSec, preferMin);
+      const specific = selected.length > 0 && selected.length <= 2 && areaMatch >= 0.85;
+      score *= inLib || specific ? (1 + f) / 2 : f;
+    }
     if (voiceKnown === 'unknown') score *= 0.7;
     if (filters.styles?.length) {
       const has = filters.styles.some((s) => (video.profile?.styles?.[s] ?? 0) >= 0.3);

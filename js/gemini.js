@@ -5,8 +5,8 @@ const HEADERS = { 'X-Unfurl': '1', 'Content-Type': 'application/json' };
 
 export class AIError extends Error {
   /** @param {string} message  something a person can read
-   *  @param {string} [code]   no_key | daily_cap | invalid_key | model | busy | refused | too_long | empty | bad_answer | unreachable | rejected | offline */
-  constructor(message, code = 'error') { super(message); this.name = 'AIError'; this.code = code; }
+   *  @param {string} [code]   no_key | daily_cap | google_daily | invalid_key | model | busy | refused | too_long | empty | bad_answer | unreachable | rejected | offline */
+  constructor(message, code = 'error', { retryAfter = null } = {}) { super(message); this.name = 'AIError'; this.code = code; this.retryAfter = retryAfter; }   // retryAfter: seconds Google asks to wait (busy)
 }
 
 let cached = null;
@@ -55,7 +55,7 @@ export async function askGemini({ system = '', prompt, video = null, search = fa
   try { r = await fetch('/api/gemini/generate', { method: 'POST', headers: HEADERS, body: JSON.stringify({ system, prompt, video, search, json, maxTokens, lowRes }) }); }
   catch { throw new AIError('Could not reach the server. Is it still running?', 'offline'); }
   const body = await r.json().catch(() => null);
-  if (!r.ok || !body?.ok) throw new AIError(body?.message || body?.error || `Gemini could not answer (HTTP ${r.status}).`, body?.error || 'error');
+  if (!r.ok || !body?.ok) throw new AIError(body?.message || body?.error || `Gemini could not answer (HTTP ${r.status}).`, body?.error || 'error', { retryAfter: body?.retryAfter ?? null });
   if (cached) cached = { ...cached, usedToday: (cached.usedToday ?? 0) + 1 };
   return body;
 }

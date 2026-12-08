@@ -2,23 +2,29 @@
 // never touches the reserve, stops when told to, and says why it stopped.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ctx, quotaInfo } from '../../js/ctx.js';
+import { ctx, quotaInfo, client } from '../../js/ctx.js';
 import { freshState, addToLibrary } from '../../js/state.js';
 import { analyzeVideoText } from '../../js/analyze.js';
-import { quotaDay } from '../../js/youtube.js';
-import { channelsToRead, thinAreas, runAutopilot, sweepSummary } from '../../js/autopilot.js';
+import { quotaDay, importVideoIds } from '../../js/youtube.js';
+import { channelsToRead, thinAreas, runAutopilot, runGeminiPhase, sweepSummary } from '../../js/autopilot.js';
+import { scoring } from '../../js/model.js';
 import { handle as fakeApi, fault, VIDEOS, chId } from '../helpers/fake-youtube.js';
 
 const CALM = chId('Calm Hips Studio'), TINY = chId('Tiny Yoga Room');
 
 /** A fetch that answers the YouTube API from the fake, and the app's own AI routes from `ai`. */
-function net({ ai = null } = {}) {
-  const calls = { gen: 0 };
+function net({ ai = null, find = null, fail = null } = {}) {
+  const calls = { gen: 0, find: 0, watched: [] };
   globalThis.fetch = async (url, init) => {
     const u = String(url);
     if (u.startsWith('https://www.googleapis.com/youtube/v3')) { const { status, body } = fakeApi(u); return { ok: status < 400, status, json: async () => body }; }
     if (u.includes('/api/gemini/status')) return { ok: true, status: 200, json: async () => ai ?? { ready: false } };
-    if (u.includes('/api/gemini/generate')) { calls.gen++; return { ok: true, status: 200, json: async () => ({ ok: true, model: 'gemini-test', sources: [], queries: [], text: JSON.stringify({ summary: 'ok', kind: { id: 'yoga', confidence: 0.7, evidence: ['x'] }, level: 'beginner', pace: 'slow', props: [], areas: { hip_flexors: 0.9 }, sections: [{ t: 0, label: 'Intro' }, { t: 60, label: 'Lunge' }, { t: 180, label: 'Pigeon pose' }], cautions: [] }) }) }; }
+    if (u.includes('/api/gemini/generate')) {
+      const sent = JSON.parse(init.body);
+      if (sent.search) { calls.find++; return { ok: true, status: 200, json: async () => ({ ok: true, model: 'gemini-test', sources: [], queries: ['q'], text: typeof find === 'function' ? find(sent) : find ?? '[]' }) }; }
+      if (fail) return { ok: false, status: 429, json: async () => ({ ok: false, error: fail, message: `Gemini says ${fail}` }) };
+      calls.gen++; if (sent.video) calls.watched.push(sent.video);
+      return { ok: true, status: 200, json: async () => ({ ok: true, model: 'gemini-test', sources: [], queries: [], text: JSON.stringify({ summary: 'ok', kind: { id: 'yoga', confidence: 0.7, evidence: ['x'] }, level: 'beginner', pace: 'slow', props: [], areas: { hip_flexors: 0.9 }, sections: [{ t: 0, label: 'Intro' }, { t: 60, label: 'Lunge' }, { t: 180, label: 'Pigeon pose' }], cautions: [] }) }) }; }
     throw new Error(`unexpected request ${u} ${init?.method ?? ''}`);
   };
   return calls;
@@ -148,4 +154,125 @@ test('the AI helper gets the rest of its own allowance: a few videos watched, ne
   const unready = net({ ai: { ready: false } });
   setup({ used: 9800, library: fromCalm });
   assert.equal((await runAutopilot({ reserve: 300, ai: true })).aiRead, 0); assert.equal(unready.gen, 0);
+});
+
+// ---------------------------------------------------------------- Gemini's own day
+
+const GEM = { ready: true, dailyCap: 100, usedToday: 0 };
+const discovered = (id, extra = {}) => { const rec = { id, title: 'Hip opener yoga flow', channel: 'Some Teacher', channelId: 'UCsometeacher000000000000', description: 'a stretch', tags: [], durationSec: 1800, views: 80000, likes: 3000, verified: true, source: 'search', embeddable: true, ...extra }; return { ...rec, profile: analyzeVideoText(rec) }; };
+const blankOut = () => ({ added: 0, filtered: 0, aiRead: 0, aiFound: 0, aiRequests: 0, aiMinutes: 0, aiStopped: '', notes: [], steps: [] });
+const phase = (o = {}) => { const out = blankOut(); return runGeminiPhase({ out, log: (name, units, detail) => out.steps.push({ name, units, detail }), ...o }).then(() => out); };
+
+test('Gemini has its own day: with no YouTube key it still watches the videos, and says why it did not look for new ones', async () => {
+  const calls = net({ ai: GEM });
+  const state = setup({ key: '', library: fromCalm });
+  const r = await runAutopilot({ reserve: 300, ai: true });
+  assert.equal(r.stopped, 'no_key');
+  assert.deepEqual([r.aiRead, r.aiRequests, r.aiMinutes, calls.watched.length], [3, 3, 30, 3]);
+  assert.ok(fromCalm.every((id) => state.videos[id].ai), 'every library video now has Gemini’s reading');
+  assert.deepEqual([state.aiUse.calls, state.aiUse.watchSec], [3, 1800], 'and the day’s use was written down');
+  assert.match(r.notes.join(' '), /no YouTube key to confirm/);
+  assert.match(sweepSummary(r), /3 Gemini requests, 30 min of video/);
+});
+
+test('Gemini has its own day: with all of YouTube’s units spent it works all the same', async () => {
+  const calls = net({ ai: GEM });
+  setup({ used: 10000, library: fromCalm });
+  const r = await runAutopilot({ reserve: 300, ai: true });
+  assert.equal(calls.gen, 3); assert.equal(r.aiRead, 3);
+  assert.match(r.notes.join(' '), /not enough YouTube units/);
+});
+
+test('the minutes it may watch are a budget: the videos that fit are watched, the rest is only read', async () => {
+  const calls = net({ ai: GEM });
+  setup({ used: 10000, library: fromCalm });
+  const r = await runAutopilot({ reserve: 300, ai: true, aiMinutes: 25 });
+  assert.equal(calls.watched.length, 2, 'two 10-minute videos fit into 25 minutes');
+  assert.equal(calls.gen, 3, 'the third was read as text instead');
+  assert.deepEqual([r.aiRead, r.aiMinutes], [3, 20]);
+  const none = net({ ai: GEM });
+  const state = setup({ used: 10000, library: fromCalm });
+  state.aiUse = { day: quotaDay(), calls: 4, watchSec: 25 * 60 };
+  const r2 = await runAutopilot({ reserve: 300, ai: true, aiMinutes: 25 });
+  assert.equal(none.watched.length, 0, 'the day’s minutes were already used: no video is watched');
+  assert.match(r2.notes.join(' '), /its 25 minutes are used/);
+  assert.equal(none.gen, 3, 'but it can still read text');
+});
+
+test('beyond the library: discovered videos that score well are watched, weak ones are not', async () => {
+  const calls = net({ ai: GEM });
+  const state = setup({ used: 10000 });
+  state.videos.goodvid0001 = discovered('goodvid0001');
+  state.videos.weakvid0001 = discovered('weakvid0001', { views: 120, likes: 1, title: 'Hip opener yoga flow' });
+  const sc = scoring(state);
+  assert.ok(sc.score(state.videos.goodvid0001).score >= 65 && sc.score(state.videos.weakvid0001).score < 65, 'the fixture: one good, one weak');
+  const r = await runAutopilot({ reserve: 300, ai: true });
+  assert.deepEqual(calls.watched, ['goodvid0001'], 'only the good one');
+  assert.ok(state.videos.goodvid0001.ai && !state.videos.weakvid0001.ai);
+  assert.equal(r.aiRead, 1);
+});
+
+test('a night with nothing to do says so, in words', async () => {
+  const calls = net({ ai: GEM });
+  const state = setup({ used: 10000 });
+  let r = await runAutopilot({ reserve: 300, ai: true });
+  assert.equal(calls.gen, 0); assert.match(r.notes.join(' '), /no video of yours or from a search is stored yet/);
+  state.videos.weakvid0001 = discovered('weakvid0001', { views: 120, likes: 1 });
+  r = await runAutopilot({ reserve: 300, ai: true });
+  assert.match(r.notes.join(' '), /none is yours or scores 65 or more/);
+  assert.ok(r.steps.some((x) => x.name === 'Gemini watched videos' && /nothing to watch/.test(x.detail)));
+  net({ ai: { ready: false } });
+  r = await runAutopilot({ reserve: 300, ai: true });
+  assert.match(r.notes.join(' '), /AI helper is not set up/);
+  net({ ai: { ...GEM, dailyCap: 10, usedToday: 9 } });
+  r = await runAutopilot({ reserve: 300, ai: true });
+  assert.match(r.notes.join(' '), /requests are already used/);
+});
+
+test('Google saying its daily limit is reached stops Gemini for the day, with the reason, and nothing else is spoiled', async () => {
+  net({ ai: GEM, fail: 'google_daily' });
+  const state = setup({ used: 10000, library: fromCalm });
+  const r = await runAutopilot({ reserve: 300, ai: true });
+  assert.equal(r.aiStopped, 'google_daily'); assert.equal(r.aiRead, 0);
+  assert.match(r.notes.join(' '), /google_daily/);
+  assert.ok(!fromCalm.some((id) => state.videos[id].ai));
+  assert.equal(state.aiUse?.calls ?? 0, 0, 'a refused request used nothing');
+});
+
+test('Gemini suggests videos, YouTube confirms them, and what does not exist or does not qualify is left out', async () => {
+  const hips = VIDEOS.filter((v) => v.topic === 'hips').slice(0, 2);
+  const urls = hips.map((v) => ({ title: v.title, channel: v.channel, url: `https://www.youtube.com/watch?v=${v.id}`, why: 'fits' }));
+  urls.push({ title: 'Invented', channel: 'Nobody', url: 'https://www.youtube.com/watch?v=NOSUCHVID01', why: 'made up' });
+  const calls = net({ ai: GEM, find: JSON.stringify(urls) });
+  const state = setup({ used: 0 });
+  state.prefs.minScore = 0;
+  const out = await phase({ aiMinutes: 0 });
+  assert.equal(calls.find, 2, 'asked about the two thinnest areas');
+  assert.equal(out.aiFound, 2, 'the two real videos were added');
+  assert.ok(hips.every((v) => state.videos[v.id]?.source === 'search'), 'with their details from YouTube, not from Gemini');
+  assert.ok(!state.videos.NOSUCHVID01, 'the invented one is nowhere');
+  assert.ok(out.steps.some((x) => /^Gemini finds/.test(x.name) && /did not exist/.test(x.detail)));
+  assert.deepEqual([out.aiRequests, out.aiRead, out.aiMinutes], [4, 2, 0], 'two searches, then (no minutes left to watch) the text of the two new videos is read');
+});
+
+test('time is up: nothing is started once the day is over', async () => {
+  const calls = net({ ai: GEM });
+  setup({ used: 0, library: fromCalm });
+  const r = await runAutopilot({ reserve: 300, ai: true, until: 1 });
+  assert.equal(calls.gen, 0); assert.equal(calls.find, 0); assert.equal(r.stopped, 'time');
+});
+
+test('checking suggested video ids with YouTube: what is known or hidden is not asked about again, the rest is checked and judged like any discovery', async () => {
+  const calls = net({ ai: GEM });
+  const state = setup({ used: 0, library: fromCalm });
+  const hips = VIDEOS.filter((v) => v.topic === 'hips' && !fromCalm.includes(v.id)).slice(0, 2).map((v) => v.id);
+  state.blocked.push(hips[1]);
+  const before = (await import('../helpers/fake-youtube.js')).fault.calls.length;
+  const none = await importVideoIds({ client: client(), ids: [...fromCalm, hips[1]], state });
+  assert.deepEqual([none.records.length, none.missing, none.filtered], [0, 0, 0], 'all known or hidden: nothing to ask');
+  assert.equal((await import('../helpers/fake-youtube.js')).fault.calls.length, before, 'and not one request was made');
+  state.prefs.minScore = 0;
+  const r = await importVideoIds({ client: client(), ids: [hips[0], 'NOSUCHVID01', hips[0]], state });
+  assert.deepEqual(r.records.map((x) => x.id), [hips[0]]); assert.equal(r.records[0].source, 'search'); assert.equal(r.missing, 1, 'the invented one is counted, not stored');
+  void calls;
 });

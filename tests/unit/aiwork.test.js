@@ -22,7 +22,7 @@ function stub(...replies) {
     calls.push({ url, body });
     const r = replies.length > 1 ? replies.shift() : replies[0];
     if (typeof r === 'string') return { ok: true, status: 200, json: async () => ({ ok: true, text: r, model: 'gemini-test', sources: [], queries: [] }) };
-    return { ok: false, status: r.status ?? 502, json: async () => ({ ok: false, error: r.error, message: r.message }) };
+    return { ok: false, status: r.status ?? 502, json: async () => ({ ok: false, error: r.error, message: r.message, retryAfter: r.retryAfter }) };
   };
 }
 function setup(videos = [], library = []) {
@@ -93,7 +93,7 @@ test('reading many: counts what worked, skips what failed, and stops by itself w
   assert.deepEqual([ok.done, ok.failed.length, ok.stopped], [4, 0, null]);
   assert.equal(progress.length, 4); assert.match(progress[0], /^1 of 4/);
 
-  for (const code of ['daily_cap', 'busy', 'invalid_key', 'no_key', 'model']) {
+  for (const code of ['daily_cap', 'google_daily', 'invalid_key', 'no_key', 'model']) {
     setup(ids.map((i) => vid(i)), ids);
     stub(ANSWER, { error: code, message: `stop: ${code}` }, ANSWER);
     const res = await readMany(ids, { mode: 'video', pauseMs: 0 });
@@ -112,6 +112,32 @@ test('reading many: counts what worked, skips what failed, and stops by itself w
   let n = 0;
   const stopped = await readMany(ids, { mode: 'video', pauseMs: 0, shouldStop: () => n++ >= 2 });
   assert.deepEqual([stopped.done, stopped.stopped], [2, 'you'], 'the Stop button ends it between videos');
+});
+
+test('a short pause Google asks for is waited out and the same video tried again; only a pause that never ends stops the run', async () => {
+  const ids = ['p0000000001', 'p0000000002', 'p0000000003'];
+  setup(ids.map((i) => vid(i)), ids);
+  stub(ANSWER, { error: 'busy', message: 'slow down', retryAfter: 12 }, ANSWER);
+  const waits = [];
+  const ok = await readMany(ids, { mode: 'video', pauseMs: 0, sleepFn: async (ms) => { waits.push(ms); } });
+  assert.deepEqual([ok.done, ok.stopped, waits], [3, null, [12000]], 'one wait of the 12 seconds Google named, then every video was read');
+  assert.equal(ctx.state.aiUse.calls, 3, 'and only the answered requests were counted: the refused one used nothing');
+  setup(ids.map((i) => vid(i)), ids);
+  stub(ANSWER, { error: 'busy', message: 'still busy' });
+  const w2 = [];
+  const stuck = await readMany(ids, { mode: 'video', pauseMs: 0, sleepFn: async (ms) => { w2.push(ms); } });
+  assert.deepEqual([stuck.done, stuck.stopped, w2.length], [1, 'busy', 3], 'a pause that never ends: three waits (30 s each when Google names no time), then it stops');
+  assert.deepEqual(w2, [30000, 30000, 30000]);
+});
+
+test('every answered request is counted against the day: the request, and the minutes of video that were watched', async () => {
+  setup([vid('c0000000001', { durationSec: 1500 }), vid('c0000000002', { durationSec: 600 })], ['c0000000001', 'c0000000002']);
+  stub(ANSWER);
+  await readStoredVideo('c0000000001', { mode: 'video' });
+  await readStoredVideo('c0000000002', { mode: 'text' });
+  const { calls, watchSec, day } = ctx.state.aiUse;
+  assert.deepEqual([calls, watchSec], [2, 1500], 'two requests; only the watched video counts as minutes');
+  assert.match(day, /^\d{4}-\d{2}-\d{2}$/);
 });
 
 test('teachers from Gemini: asked about with the list excluded, checked, kept once, capped, and removable', async () => {

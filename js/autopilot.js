@@ -6,7 +6,8 @@
 //   - read more of the channels you like (favourites, followed, most of your library): their newest 150 uploads, later up to 500
 //   - search for the muscle areas the library covers least
 //   - read the rest of the comments of videos found so far
-//   - then, if the AI helper is set up, let Gemini read library videos with what is left of its allowance
+//   - then, if the AI helper is set up, Gemini spends its OWN day (its requests and the hours of video it may watch), whatever is left of YouTube's:
+//     it suggests videos (YouTube confirms them), watches the best videos (yours first, then discovered ones that score well) and reads the rest
 // The work is shared out in turns, so a big job (a long upload list) can't use up everything before the others get a go.
 // Runs in the page ("Run it now") and headless on the server (sweep.mjs, at the time you chose).
 
@@ -16,9 +17,14 @@ import { needsComments, QuotaError, KeyError } from './youtube.js';
 import { parentOf, areaLabel } from './lexicon.js';
 import { channelMatcher, normName } from './channel.js';
 import { aiStatus } from './gemini.js';
-import { aiCandidates, readMany } from './aiwork.js';
+import { readMany, findVideosWithGemini } from './aiwork.js';
+import { aiUseToday, planWatch, planRead, DEFAULT_WATCH_MINUTES } from './aiplan.js';
+import { scoring } from './model.js';
+import { quotaDay } from './youtube.js';
 
-export const SWEEP_DEFAULTS = { enabled: false, hoursBefore: 2, reserve: 300, ai: true };
+export const SWEEP_DEFAULTS = { enabled: false, hoursBefore: 2, reserve: 300, ai: true, aiMinutes: DEFAULT_WATCH_MINUTES };
+const PLENTY = 300;   // requests the sweep may use when the server states no daily limit
+const STOP_CODES = new Set(['daily_cap', 'google_daily', 'busy', 'invalid_key', 'no_key', 'offline', 'unreachable', 'model']);
 
 // ---------------------------------------------------------------- what is worth doing (pure: these only read the state)
 
@@ -64,21 +70,28 @@ export function thinAreas(state, round = 0, n = 2) {
 // ---------------------------------------------------------------- the run
 
 /**
- * @param {{reserve?:number, ai?:boolean, progress?:(m:string)=>void, shouldStop?:()=>boolean, maxMs?:number, clock?:()=>number, maxPasses?:number}} [o]
- *   reserve: units of today's allowance to leave untouched
+ * @param {{reserve?:number, ai?:boolean, aiMinutes?:number, until?:number, progress?:(m:string)=>void, shouldStop?:()=>boolean, maxMs?:number, clock?:()=>number, maxPasses?:number}} [o]
+ *   reserve: units of today's YouTube allowance to leave untouched; aiMinutes: minutes of video Gemini may watch today (its own allowance, not YouTube's);
+ *   until: the moment (ms since 1970) both days end, so nothing is started that cannot finish before the allowances reset
  * @returns {Promise<{startedLeft:number, left:number, spent:number, steps:{name:string, units:number, detail:string}[], added:number, commentsRead:number,
- *   channelsRead:number, searches:number, aiRead:number, stopped:string, notes:string[]}>}
+ *   channelsRead:number, searches:number, aiRead:number, aiFound:number, aiRequests:number, aiMinutes:number, stopped:string, aiStopped:string, notes:string[]}>}
  */
-export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true, progress = () => {}, shouldStop = () => false, maxMs = 90 * 60 * 1000, clock = Date.now, maxPasses = 80 } = {}) {
+export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true, aiMinutes = SWEEP_DEFAULTS.aiMinutes, until = Infinity, progress = () => {}, shouldStop = () => false, maxMs = 90 * 60 * 1000, clock = Date.now, maxPasses = 80 } = {}) {
   const { state } = ctx;
   const t0 = clock();
-  const out = { startedLeft: quotaInfo().left, left: 0, spent: 0, steps: [], added: 0, filtered: 0, commentsRead: 0, channelsRead: 0, searches: 0, aiRead: 0, stopped: '', notes: [] };
+  const out = { startedLeft: quotaInfo().left, left: 0, spent: 0, steps: [], added: 0, filtered: 0, commentsRead: 0, channelsRead: 0, searches: 0, aiRead: 0, aiFound: 0, aiRequests: 0, aiMinutes: 0, stopped: '', aiStopped: '', notes: [] };
   const finish = () => { out.left = quotaInfo().left; out.spent = out.startedLeft - out.left; return out; };
-  if (!client()) { out.stopped = 'no_key'; out.notes.push('There is no YouTube key to use (Settings), and the server has no shared one.'); return finish(); }
+  const log = (name, units, detail) => { if (units || detail) out.steps.push({ name, units, detail }); };
+  const over = () => shouldStop() || clock() - t0 > maxMs || clock() >= until;
+  const geminiPhase = async () => {   // (Gemini has its own day: it runs whether or not YouTube could be used)
+    if (!ai) return;
+    try { await runGeminiPhase({ out, log, progress, shouldStop, aiMinutes, clock, until, reserve }); }
+    catch (e) { out.notes.push(`The AI helper: ${e.message}`); }
+    ctx.store.save();
+  };
+  if (!client()) { out.stopped = 'no_key'; out.notes.push('There is no YouTube key to use (Settings), and the server has no shared one.'); await geminiPhase(); return finish(); }
 
   const free = () => quotaInfo().left - reserve;
-  const over = () => shouldStop() || clock() - t0 > maxMs;
-  const log = (name, units, detail) => { if (units || detail) out.steps.push({ name, units, detail }); };
   const spentSince = (before) => before - quotaInfo().left;
   const failed = new Set();   // tasks that found nothing to do (or nothing new): not tried again
   let round = 0, noNewSearches = 0;
@@ -160,28 +173,98 @@ export async function runAutopilot({ reserve = SWEEP_DEFAULTS.reserve, ai = true
   }
   if (!out.stopped) out.stopped = over() ? (shouldStop() ? 'you' : 'time') : free() < 250 ? 'budget' : 'done';
 
-  // the AI helper has its own daily allowance (and Google's video-hours limit): a few videos watched, then the rest read
-  if (ai && !shouldStop() && out.stopped !== 'key') {
-    try {
-      const st = await aiStatus({ fresh: true });
-      if (st?.ready) {
-        const allowed = Math.max(0, (st.dailyCap || 60) - (st.usedToday || 0) - 2);
-        const watch = aiCandidates('video').slice(0, Math.min(6, allowed));
-        let used = 0;
-        if (watch.length) { const r = await readMany(watch, { mode: 'video', shouldStop: over, pauseMs: 0, progress }); used += r.done + r.failed.length; out.aiRead += r.done; log('Gemini watched videos', 0, `${r.done} watched${r.stopped ? ` (stopped: ${r.stopped})` : ''}`); if (r.stopped && r.stopped !== 'you') out.notes.push(r.message ?? `Gemini stopped: ${r.stopped}`); }
-        const text = aiCandidates('text').slice(0, Math.max(0, allowed - used));
-        if (text.length && !over()) { const r = await readMany(text, { mode: 'text', shouldStop: over, progress }); out.aiRead += r.done; log('Gemini read videos', 0, `${r.done} read${r.stopped ? ` (stopped: ${r.stopped})` : ''}`); if (r.stopped && r.stopped !== 'you') out.notes.push(r.message ?? `Gemini stopped: ${r.stopped}`); }
-      }
-    } catch (e) { out.notes.push(`The AI helper: ${e.message}`); }
-  }
+  await geminiPhase();
   ctx.store.save();
   return finish();
+}
+
+// ---------------------------------------------------------------- Gemini's day
+
+/**
+ * Gemini's part of the sweep, on its own allowance (requests, and the minutes of video it may watch), not YouTube's:
+ *   1. it suggests videos for the areas the library covers least (only when YouTube units are left to confirm them),
+ *   2. it watches the best videos: yours first, then discovered ones that score well, the length you prefer first, as many as fit,
+ *   3. it reads the text of the rest with the requests that remain.
+ * Everything it does not do is explained in `out.notes`, so a quiet night can be understood in the morning.
+ * @param {{out:object, log:Function, progress?:Function, shouldStop?:()=>boolean, aiMinutes?:number, clock?:()=>number, until?:number, reserve?:number, findRounds?:number}} o
+ */
+export async function runGeminiPhase({ out, log, progress = () => {}, shouldStop = () => false, aiMinutes = DEFAULT_WATCH_MINUTES, clock = Date.now, until = Infinity, reserve = 0, findRounds = 2, maxMs = 75 * 60 * 1000, sleepFn } = {}) {
+  const { state } = ctx;
+  const t0 = clock();
+  const over = () => shouldStop() || clock() - t0 > maxMs || clock() >= until;
+  const st = await aiStatus({ fresh: true });
+  if (!st) { out.notes.push('Gemini was not used: the AI helper could not be reached.'); return; }
+  if (!st.ready) { out.notes.push('Gemini was not used: the AI helper is not set up (Settings → AI helper).'); return; }
+  const day = quotaDay();
+  const before = aiUseToday(state, day);
+  const requestsLeft = () => Math.max(0, (st.dailyCap ? st.dailyCap - (st.usedToday ?? 0) - 2 : PLENTY) - (aiUseToday(state, day).calls - before.calls));
+  const secondsLeft = () => Math.max(0, Math.round(aiMinutes * 60) - aiUseToday(state, day).watchSec);
+  const stopped = (r, what) => { if (r.stopped && r.stopped !== 'you') { out.aiStopped = r.stopped; out.notes.push(r.message ?? `Gemini stopped while ${what}: ${r.stopped}.`); } };
+  if (requestsLeft() <= 0) { out.notes.push(`Gemini was not used: today’s ${st.dailyCap} requests are already used.`); return; }
+  if (secondsLeft() <= 0) out.notes.push(`Gemini will not watch more videos today: its ${aiMinutes} minutes are used (it can still read text).`);
+  const preferMin = state.prefs?.preferMin ?? 0;
+
+  // 1. new videos: Gemini searches the web, YouTube confirms
+  const yt = client();
+  const ytFree = () => quotaInfo().left - reserve;   // (confirming suggestions costs YouTube units, about one per 50 videos: the reserve is respected like everywhere else)
+  if (yt && ytFree() >= 40 && requestsLeft() > 8) {
+    const areas = thinAreas(state, Math.floor(Date.now() / 864e5), findRounds);
+    for (const area of areas) {
+      if (over() || requestsLeft() <= 8 || ytFree() < 40) break;
+      progress(`Gemini looks for ${areaLabel(area)} videos…`);
+      try {
+        const r = await findVideosWithGemini({ areas: [area], minMin: preferMin || null, progress });
+        out.aiFound += r.added; out.added += r.added; out.filtered += r.filtered;
+        log(`Gemini finds: ${areaLabel(area)}`, 0, `${r.suggested} suggested, ${r.added} new${r.filtered ? `, ${r.filtered} left out by the quality filter` : ''}${r.missing ? `, ${r.missing} did not exist` : ''}`);
+      } catch (e) {
+        if (STOP_CODES.has(e.code)) { out.aiStopped = e.code; out.notes.push(e.message); return; }
+        out.notes.push(`Gemini could not suggest ${areaLabel(area)} videos: ${e.message}`);
+      }
+    }
+  } else if (!yt) out.notes.push('Gemini did not look for new videos: there is no YouTube key to confirm them with.');
+  else if (ytFree() < 40) out.notes.push('Gemini did not look for new videos: not enough YouTube units were left (above your reserve) to confirm them.');
+
+  // 2. watch the best videos
+  const sc = scoring(state);
+  const scoreOf = (v) => sc.score(v).score;
+  const pool = Object.values(state.videos).filter((v) => v.id in state.library || v.source !== 'suggestion');   // (the app’s starter list is not counted: it is not what you or a search found)
+  const unread = pool.filter((v) => !v.ai && !v.broken && v.profile);
+  const worthy = unread.filter((v) => v.id in state.library || (scoreOf(v) >= 65 && v.source !== 'suggestion'));
+  if (!over() && secondsLeft() > 0 && requestsLeft() > 0) {
+    const plan = planWatch(state, { scoreOf, maxSec: secondsLeft(), maxCount: requestsLeft(), preferSec: preferMin * 60 });
+    if (plan.ids.length) {
+      progress(`Gemini watches ${plan.ids.length} videos…`);
+      const r = await readMany(plan.ids, { mode: 'video', shouldStop: over, pauseMs: 0, progress, ...(sleepFn ? { sleepFn } : {}) });
+      out.aiRead += r.done;
+      log('Gemini watched videos', 0, `${r.done} watched (${Math.round(plan.seconds / 60)} min planned)${r.failed.length ? `, ${r.failed.length} could not be read` : ''}${r.stopped ? `, stopped: ${r.stopped}` : ''}`);
+      stopped(r, 'watching');
+    } else {
+      const reason = !pool.length ? 'no video of yours or from a search is stored yet' : !unread.length ? 'every stored video already has a reading' : !worthy.length ? `${unread.length} videos have no reading, but none is yours or scores 65 or more` : 'none of the videos that qualify could be watched (too long, not playable, or over today’s minutes)';
+      out.notes.push(`Gemini had no video to watch: ${reason}.`);
+      log('Gemini watched videos', 0, 'nothing to watch');
+    }
+  }
+
+  // 3. read the rest
+  if (!over() && requestsLeft() > 0 && !out.aiStopped) {
+    const ids = planRead(state, { scoreOf, maxCount: requestsLeft() });
+    if (ids.length) {
+      progress(`Gemini reads ${ids.length} videos…`);
+      const r = await readMany(ids, { mode: 'text', shouldStop: over, progress, ...(sleepFn ? { sleepFn } : {}) });
+      out.aiRead += r.done;
+      log('Gemini read videos', 0, `${r.done} read${r.failed.length ? `, ${r.failed.length} could not be read` : ''}${r.stopped ? `, stopped: ${r.stopped}` : ''}`);
+      stopped(r, 'reading');
+    }
+  }
+  const used = aiUseToday(state, day);
+  out.aiRequests = used.calls - before.calls;
+  out.aiMinutes = Math.round((used.watchSec - before.watchSec) / 60);
 }
 
 /** A few words for a toast or a log line. */
 export function sweepSummary(r) {
   const bits = [`${r.spent.toLocaleString()} YouTube units used`, r.added ? `${r.added} new videos` : null, r.filtered ? `${r.filtered} skipped by the quality filter` : null, r.commentsRead ? `${r.commentsRead} comments read` : null, r.channelsRead ? `${r.channelsRead} teachers read` : null,
-    r.searches ? `${r.searches} searches` : null, r.aiRead ? `${r.aiRead} videos read by Gemini` : null].filter(Boolean);
+    r.searches ? `${r.searches} searches` : null, r.aiRead ? `${r.aiRead} videos read by Gemini` : null, r.aiFound ? `${r.aiFound} found by Gemini` : null, r.aiRequests ? `${r.aiRequests} Gemini requests${r.aiMinutes ? `, ${r.aiMinutes} min of video` : ''}` : null].filter(Boolean);
   const why = { done: 'nothing left to do', budget: 'the reserve was reached', quota: 'the day’s allowance ran out', time: 'out of time', you: 'stopped', no_key: 'no YouTube key', key: 'the key was refused', error: 'stopped by an error' }[r.stopped] ?? r.stopped;
   return `${bits.join(', ')} (${why}).`;
 }

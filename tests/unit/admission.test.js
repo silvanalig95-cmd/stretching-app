@@ -83,8 +83,9 @@ test('videos from a blocked channel are never admitted, and neither are videos y
   const r2 = await importSource({ client: client(disguise(CHANGES)), input: chId(BIG), state: state2 });
   assert.ok(!r2.records.some((r) => r.id === good1) && r2.records.some((r) => r.id === good2), 'a hidden video stays hidden, its neighbours do not');
   const quiet = { [obscure]: { title: 'Quick yoga stretch', desc: 'yoga stretch', stats: { viewCount: '600', likeCount: '6' } } };
-  const plain = await importSource({ client: client(disguise(quiet)), input: chId(BIG), state: freshState() });
-  const state3 = freshState(); favoriteChannel(state3, { channel: BIG, channelId: chId(BIG) });
+  const plainState = freshState(); plainState.prefs.preferMin = 0;   // (these two are about favourites, not about length)
+  const plain = await importSource({ client: client(disguise(quiet)), input: chId(BIG), state: plainState });
+  const state3 = freshState(); state3.prefs.preferMin = 0; favoriteChannel(state3, { channel: BIG, channelId: chId(BIG) });
   const fav = await importSource({ client: client(disguise(quiet)), input: chId(BIG), state: state3 });
   assert.ok(!plain.records.some((r) => r.id === obscure) && fav.records.some((r) => r.id === obscure), 'a brand-new upload from a favourite teacher is let in');
 });

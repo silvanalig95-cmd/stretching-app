@@ -5,6 +5,8 @@ import { ctx } from '../ctx.js';
 import { aiStatus, aiSave, aiModels, askGemini, forgetAiStatus } from '../gemini.js';
 import { offerModels, pickModel } from '../ai.js';
 import { toast } from '../modal.js';
+import { aiUseToday } from '../aiplan.js';
+import { quotaDay } from '../youtube.js';
 
 export function aiPanel() {
   const el = h('section', { class: 'panel', id: 'ai-panel' }, h('h2', null, 'AI helper (Gemini)'), h('p', { class: 'hint' }, 'Loading…'));
@@ -55,6 +57,7 @@ export function aiPanel() {
             } }, 'Test it'))) : null,
           st.ready && st.dailyCap ? h('div', { class: 'quota', id: 'ai-quota' }, h('span', null, `Today: ${st.usedToday} of ${st.dailyCap} requests`),
             (() => { const b = h('span', { class: 'bar' }, h('i')); b.firstChild.style.width = `${Math.min(100, (st.usedToday / st.dailyCap) * 100)}%`; return b; })()) : null,
+          st.ready ? (() => { const u = aiUseToday(ctx.state, quotaDay()); return h('p', { class: 'hint', id: 'ai-watched' }, u.watchSec ? `Video watched by Gemini today: ${Math.round(u.watchSec / 60)} minutes (Google’s free tier allows about 8 hours a day).` : 'No video watched by Gemini yet today.'); })() : null,
           h('details', { class: 'steps' }, h('summary', null, 'How do I get a key? (free, ~2 minutes)'),
             h('ol', null,
               h('li', null, 'Open ', h('a', { href: 'https://aistudio.google.com/apikey', target: '_blank', rel: 'noopener noreferrer' }, 'aistudio.google.com/apikey'), ' and sign in with a Google account.'),

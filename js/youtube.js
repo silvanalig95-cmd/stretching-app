@@ -190,9 +190,10 @@ export const needsComments = (v) => !!v && !v.comments && !(v.evidence?.n > 0) &
  * @param {{client:YouTubeClient, state:object, ids:string[], max?:number, budget?:number, concurrency?:number, priority?:Set<string>, progress?:(m:string)=>void}} o
  * @returns {Promise<{read:number, withEvidence:number, remaining:number, stopped:null|'quota'|'key'|'budget'|'cap'}>}
  */
-export async function readCommentsFor({ client, state, ids, max = 300, budget = Infinity, concurrency = 4, priority = new Set(), progress = () => {} }) {
+export async function readCommentsFor({ client, state, ids, max = 300, budget = Infinity, concurrency = 4, priority = new Set(), longSec = 0, progress = () => {} }) {
+  const long = (v) => (longSec && (v.durationSec ?? 0) >= longSec ? 1 : 0);   // the routines you actually want (long ones) are read before short ones
   const todo = [...new Set(ids)].map((id) => state.videos[id]).filter(needsComments)
-    .sort((a, b) => (priority.has(b.id) - priority.has(a.id)) || ((b.commentCount ?? 0) - (a.commentCount ?? 0)));
+    .sort((a, b) => (priority.has(b.id) - priority.has(a.id)) || (long(b) - long(a)) || ((b.commentCount ?? 0) - (a.commentCount ?? 0)));
   const allowed = Math.max(0, Math.min(max, Number.isFinite(budget) ? Math.floor(budget) : max));
   const batch = todo.slice(0, allowed);
   let next = 0, read = 0, withEvidence = 0, stopped = null;
@@ -502,6 +503,20 @@ async function recordsFor(client, ids, state, source, channelInfo) {
     if (verdict && !verdict.ok) { if (verdict.reason === 'score') rejected[rec.id] = verdict.score; } else records.push(rec);
   }
   return { records, channels, skipped: details.length - keep.length, missing: ids.length - details.length, filtered: all.length - records.length, rejected };
+}
+
+/**
+ * Check video leads (ids Gemini suggested, say) against YouTube itself: does each one exist, is it usable, and does it pass the quality filter?
+ * A lead that does not exist costs nothing but its place in the batch (1 unit per 50). Never mutates `state`.
+ * @returns {{records:object[], rejected:Record<string,number>, filtered:number, missing:number, skipped:number}}
+ */
+export async function importVideoIds({ client, ids, state, progress = () => {} }) {
+  const known = new Set([...Object.keys(state.videos), ...(state.blocked ?? [])]);
+  const wanted = [...new Set(ids)].filter((id) => !known.has(id));
+  if (!wanted.length) return { records: [], rejected: {}, filtered: 0, missing: 0, skipped: 0 };
+  progress(`Checking ${wanted.length} suggested videos with YouTube…`);
+  const r = await recordsFor(client, wanted, state, 'channel');   // judged like a channel's videos: nothing is kept just because it was suggested
+  return { records: r.records.map((rec) => ({ ...rec, source: 'search' })), rejected: r.rejected, filtered: r.filtered, missing: r.missing, skipped: r.skipped };
 }
 
 /**

@@ -14,7 +14,7 @@ import { VOICES } from './teacher.js';
 import { mergeVideo } from './youtube.js';
 import { STYLE_BY_ID } from './style.js';
 import { localDate, channelKey, channelBlocker, channelMatcher, scoring } from './model.js';
-import { DEFAULT_KINDS, DEFAULT_MIN_SCORE, rejectedRecently } from './score.js';
+import { DEFAULT_KINDS, DEFAULT_MIN_SCORE, DEFAULT_PREFER_MIN, rejectedRecently } from './score.js';
 import { APP_NAME } from './brand.js';
 import { normName } from './channel.js';
 
@@ -24,7 +24,9 @@ export const DEFAULT_TRUSTED = [
   'Yoga With Adriene', 'Yoga With Kassandra', 'Sarah Beth Yoga', 'Boho Beautiful', 'Mady Morrison', 'Travis Eliot', 'Breathe and Flow',
 ];
 export const DEFAULT_PREFS = {
-  trusted: DEFAULT_TRUSTED, adventure: 0.35, minMin: 10, maxMin: 25, searchWeb: true,
+  trusted: DEFAULT_TRUSTED, adventure: 0.35, minMin: 20, maxMin: 90, searchWeb: true,
+  smartSearch: true,   // a search starts from the videos you have collected and asks YouTube only for what they don't cover (js/searchplan.js)
+  preferMin: DEFAULT_PREFER_MIN,   // the shortest video you usually want, in minutes: shorter ones rank lower and are collected sparingly, never left out (0 = no preference)
   thoroughness: 'balanced',   // how wide a web search goes: quick | balanced | thorough | exhaustive (see THOROUGHNESS)
   autoLibrary: false,  // true: everything a search finds is added to your library automatically
   focus: [],           // your standing tight / weak spots: [{id, mode}]
@@ -62,6 +64,7 @@ export function emptyState() {
     queryLog: {},    // normalized query -> {count, order, nextPageToken, lastAt}
     rejected: {},    // videos the quality filter turned away: id -> [score, day number]. Remembered so they are not fetched and judged again and again (js/state.js rememberRejected)
     quota: { day: '', used: 0 },
+    aiUse: { day: '', calls: 0, watchSec: 0 },   // what the AI helper has used today (Google's day): requests, and seconds of video watched (js/aiplan.js)
   };
 }
 
@@ -69,7 +72,7 @@ export function emptyState() {
 export function splitState(state) {
   return {
     profile: { app: 'unfurl', schema: SCHEMA, library: state.library, history: state.history, blocked: state.blocked, blockedChannels: state.blockedChannels, favoriteChannels: state.favoriteChannels, teacherVoices: state.teacherVoices, myTeachers: state.myTeachers, teacherChannels: state.teacherChannels, collections: state.collections, styleFixes: state.styleFixes, following: state.following, savedSearches: state.savedSearches, prefs: state.prefs },
-    index: { schema: SCHEMA, analysisVersion: state.analysisVersion, suggestionsVersion: state.suggestionsVersion, videos: state.videos, channels: state.channels, queryLog: state.queryLog, rejected: state.rejected, quota: state.quota },
+    index: { schema: SCHEMA, analysisVersion: state.analysisVersion, suggestionsVersion: state.suggestionsVersion, videos: state.videos, channels: state.channels, queryLog: state.queryLog, rejected: state.rejected, quota: state.quota, aiUse: state.aiUse },
   };
 }
 
@@ -170,7 +173,16 @@ export function loadState({ profile = null, index = null, legacy = null } = {}) 
     if (isObj(p.styleFixes)) s.styleFixes = Object.fromEntries(Object.entries(p.styleFixes).filter(([k, v]) => typeof k === 'string' && STYLE_BY_ID[v]));
     if (Array.isArray(p.following)) s.following = p.following;
     if (Array.isArray(p.savedSearches)) s.savedSearches = p.savedSearches.filter((x) => isObj(x) && typeof x.q === 'string');
-    if (isObj(p.prefs)) s.prefs = { ...s.prefs, ...p.prefs };
+    if (isObj(p.prefs)) {
+      s.prefs = { ...s.prefs, ...p.prefs };
+      if (!('preferMin' in p.prefs)) {   // saved before there was a length preference
+        s.prefs.preferMin = DEFAULT_PREFER_MIN; if (!readOnly) changed = true;   // (data from a newer version is shown as it is and never rewritten)
+        if (p.prefs.minMin === 10 && p.prefs.maxMin === 25 && !readOnly) {   // the old starting range, never changed: it left out every long video
+          s.prefs.minMin = 20; s.prefs.maxMin = 90;
+          notes.push(`Today now starts at ${DEFAULT_PREFER_MIN} minutes and goes up to 90: shorter routines are rarely what people want, and the old 10–25 range hid every long one. You can change it on Today, and the shortest length you usually want under Settings → Quality filter.`);
+        }
+      }
+    }
   }
   if (ix && ((ix.schema ?? 1) === SCHEMA || readOnly)) {
     if (isObj(ix.videos)) s.videos = ix.videos;
@@ -178,6 +190,7 @@ export function loadState({ profile = null, index = null, legacy = null } = {}) 
     if (isObj(ix.queryLog)) s.queryLog = ix.queryLog;
     if (isObj(ix.rejected)) s.rejected = Object.fromEntries(Object.entries(ix.rejected).filter(([k, v]) => /^[\w-]{11}$/.test(k) && Array.isArray(v) && Number.isFinite(v[0]) && Number.isFinite(v[1])).slice(-MAX_REJECTED));
     if (isObj(ix.quota)) s.quota = ix.quota;
+    if (isObj(ix.aiUse) && typeof ix.aiUse.day === 'string') s.aiUse = { day: ix.aiUse.day, calls: Math.max(0, Number(ix.aiUse.calls) || 0), watchSec: Math.max(0, Number(ix.aiUse.watchSec) || 0) };
     s.suggestionsVersion = ix.suggestionsVersion ?? 0;
     s.analysisVersion = ix.analysisVersion ?? 1;
   } else if (ix) {

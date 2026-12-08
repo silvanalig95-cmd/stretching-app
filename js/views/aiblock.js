@@ -4,7 +4,7 @@
 import { h, fill } from '../dom.js';
 import { ctx } from '../ctx.js';
 import { aiStatusNow } from '../gemini.js';
-import { readingLine } from '../ai.js';
+import { readingLine, readingFacts } from '../ai.js';
 import { aiCandidates, readMany } from '../aiwork.js';
 import { toast } from '../modal.js';
 
@@ -54,6 +54,7 @@ export function aiReadingBlock(video, { onRemove = () => {} } = {}) {
     h('h3', null, '✨ Gemini’s reading'),
     h('p', { class: 'hint' }, readingLine(ai), ai.model ? ` · ${ai.model}` : ''),
     ai.summary ? h('p', null, ai.summary) : null,
+    (() => { const facts = readingFacts(ai); return facts.length ? h('dl', { class: 'ai-facts', id: 'ai-facts' }, facts.flatMap((f) => [h('dt', null, f.label), h('dd', null, f.text)])) : null; })(),
     ai.cautions?.length ? h('ul', { class: 'ai-cautions' }, ai.cautions.map((c) => h('li', null, '⚠ ', c))) : null,
     h('p', { class: 'hint' }, 'An estimate by an AI: it can misjudge a pose or a time. It only adds to what the words say, and never overrides a kind you set yourself.',
       ' ', h('button', { class: 'link', type: 'button', id: 'ai-remove-reading', onclick: onRemove }, 'Remove this reading')));

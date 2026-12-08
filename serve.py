@@ -47,7 +47,7 @@ SETTINGS (environment variables; every one has a command-line flag too)
   UNFURL_GEMINI_KEY       a Gemini API key for the optional AI helper, kept ON THE SERVER (a person's own key in Settings wins)
   UNFURL_GEMINI_KEY_FILE  same, read from a file
   UNFURL_GEMINI_MODEL     the Gemini model to use (default gemini-flash-latest; people can pick another in Settings)
-  UNFURL_USER_DAILY_AI_CALLS  per-user daily cap on AI-helper requests (default 60; 0 = no cap)
+  UNFURL_USER_DAILY_AI_CALLS  per-user daily cap on AI-helper requests (default 200; 0 = no cap). Google's own free limit applies on top.
   UNFURL_NODE             the Node.js program the nightly sweep uses (default: the one on the PATH; the sweep needs Node 18 or newer)
   UNFURL_BUILD            a label for this build (default: the git commit)
   UNFURL_POLL_SECONDS     how often open pages check for a new version (default 60)
@@ -91,7 +91,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qsl, urlencode, unquote, quote
 
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.15.0"
 ROOT = Path(__file__).resolve().parent
 PUBLIC = {"index.html", "css", "js", "data", "favicon.svg"}  # the only things served
 MAX_BODY = 40 * 1024 * 1024
@@ -110,7 +110,7 @@ GEMINI_DEFAULT_MODEL = "gemini-flash-latest"                        # an alias G
 GEMINI_MAX_TEXT = 60_000      # characters of instructions or of question
 GEMINI_MAX_TOKENS = 16_000
 VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
-SWEEP_DEFAULTS = {"enabled": False, "hoursBefore": 2.0, "reserve": 300, "ai": True}
+SWEEP_DEFAULTS = {"enabled": False, "hoursBefore": 2.0, "reserve": 300, "ai": True, "aiMinutes": 420}
 SWEEP_IDLE_SECONDS = 600     # a scheduled sweep waits until nobody has used the app for this long
 SWEEP_MAX_MINUTES = 90
 LOGIN_FAILS_BEFORE_LOCK = 5
@@ -148,7 +148,7 @@ class Config:
         self.gemini_key = ""            # a Gemini key kept on the server (optional); a person's own key in ai.json wins
         self.gemini_upstream = GEMINI_UPSTREAM
         self.gemini_model = GEMINI_DEFAULT_MODEL
-        self.user_daily_ai_calls = 60
+        self.user_daily_ai_calls = 200
         self.node = ""                 # the Node.js program the nightly sweep runs with (default: the one on the PATH)
         self.build = ""
         self.poll_seconds = 60
@@ -580,6 +580,9 @@ def sweep_clean(raw) -> dict:
             s["reserve"] = r
         if isinstance(raw.get("ai"), bool):
             s["ai"] = raw["ai"]
+        m = raw.get("aiMinutes")
+        if isinstance(m, int) and not isinstance(m, bool) and 0 <= m <= 1440:
+            s["aiMinutes"] = m
     return s
 
 
@@ -590,6 +593,8 @@ def sweep_valid(key: str, v) -> bool:
         return isinstance(v, (int, float)) and not isinstance(v, bool) and 0.5 <= v <= 12
     if key == "reserve":
         return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 9000
+    if key == "aiMinutes":
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1440
     return False
 
 
@@ -708,11 +713,12 @@ class SweepManager:
             s = self.settings(user)
             host = "127.0.0.1" if c.host in ("0.0.0.0", "::", "", "localhost") else c.host
             cmd = [self.node()[0], str(ROOT / "sweep.mjs"), "--base", f"http://{host}:{c.port}", "--reserve", str(s["reserve"]), "--ai", "1" if s["ai"] else "0",
+                   "--ai-minutes", str(s["aiMinutes"]), "--until", str(int(next_quota_reset(self.now()).timestamp() * 1000)),   # (both of Google's days end then: nothing is started that cannot finish)
                    "--max-minutes", str(SWEEP_MAX_MINUTES)] + (["--user", user] if user else [])
             env = dict(os.environ, UNFURL_SWEEP_TOKEN=self.token)
             if c.yt_upstream != YT_UPSTREAM:
                 env["UNFURL_SWEEP_YT_BASE"] = c.yt_upstream   # (tests point YouTube at a stand-in)
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=SWEEP_MAX_MINUTES * 60 + 180, env=env, cwd=str(ROOT))
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=(SWEEP_MAX_MINUTES + 80) * 60 + 180, env=env, cwd=str(ROOT))
             line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.startswith("SWEEP_RESULT ")), None)
             if line:
                 res = json.loads(line[len("SWEEP_RESULT "):])
@@ -1227,9 +1233,14 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(HTTPStatus.BAD_GATEWAY, {"error": "invalid_key", "message": "Google did not accept the Gemini API key" + where + (f" (Google says: {msg})" if msg and "api key" not in low else "")})
         if status == 404:
             return self._json(HTTPStatus.BAD_GATEWAY, {"error": "model", "message": "Google doesn't know that model. Choose another in Settings (the list comes from Google)."})
+        if status == 429 and re.search(r"per[_ ]?day", json.dumps(doc), re.I):   # Google's own daily free limit for this key (the quota id says "PerDay"): nothing more today
+            give_back()
+            return self._json(HTTPStatus.BAD_GATEWAY, {"error": "google_daily", "message": "Google's free daily limit for this Gemini key is used up. It starts again at midnight Pacific time (about 09:00 in Germany)." + (f" Google says: {msg}" if msg else "")})
         if status == 429 or status >= 500:
             give_back()
-            return self._json(HTTPStatus.BAD_GATEWAY, {"error": "busy", "message": "Gemini is busy, or its free allowance is used up for the moment (a rate limit). Try again in a minute, or tomorrow if it was the daily limit." + (f" Google says: {msg}" if msg else "")})
+            wait = re.search(r"retryDelay\"?\s*:\s*\"?(\d+(?:\.\d+)?)s", json.dumps(doc))   # "retry in 34s", when Google says so
+            retry_after = min(120, max(5, int(float(wait.group(1))) + 1)) if wait else 30
+            return self._json(HTTPStatus.BAD_GATEWAY, {"error": "busy", "retryAfter": retry_after, "message": "Gemini is busy, or its free allowance is used up for the moment (a rate limit). Try again in a minute, or tomorrow if it was the daily limit." + (f" Google says: {msg}" if msg else "")})
         return self._json(HTTPStatus.BAD_GATEWAY, {"error": "rejected", "message": msg or f"Gemini refused the request (HTTP {status})."})
 
     def _gemini_call(self, url, key, payload=None):

@@ -14,8 +14,8 @@ import { blockMenu } from './blockmenu.js';
 import { favoriteButton } from './favorite.js';
 import { voiceBadge, voiceMenu } from './voice.js';
 import { teacherLink } from './teacherlink.js';
-import { aiMenu, aiReadingBlock } from './aiblock.js';
-import { readStoredVideo, removeReading } from '../aiwork.js';
+import { aiMenu, aiReadingBlock, aiGate } from './aiblock.js';
+import { readStoredVideo, removeReading, findVideosWithGemini } from '../aiwork.js';
 import { VOICE_CHOICES } from '../teacher.js';
 import { notesBlock } from './notes.js';
 import { didTodayButton } from './quicklog.js';
@@ -113,7 +113,7 @@ export function renderFilters() {
     setLength(a, b); again();
   };
   minIn.addEventListener('change', applyLen); maxIn.addEventListener('change', applyLen);
-  const presets = [['Under 10', 3, 10], ['10–20', 10, 20], ['20–30', 20, 30], ['30–45', 30, 45], ['Any', null, null]];
+  const presets = [['20 or longer', 20, 90], ['Under 10', 3, 10], ['10–20', 10, 20], ['20–30', 20, 30], ['30–45', 30, 45], ['Any', null, null]];
 
   const hasBodyData = prefs.focus.length || ctx.state.history.length;
   const picker = areaPicker({
@@ -174,6 +174,11 @@ export function renderFilters() {
           h('input', { type: 'checkbox', id: 'web-toggle', checked: prefs.searchWeb && ctx.hasKey, disabled: !ctx.hasKey,
             onchange: (e) => { prefs.searchWeb = e.target.checked; ctx.store.save(); } }),
           ' Search the web for new videos'),
+        ctx.hasKey ? h('label', { class: 'check' },
+          h('input', { type: 'checkbox', id: 'smart-toggle', checked: prefs.smartSearch !== false, disabled: !prefs.searchWeb,
+            title: 'The nightly sweep and every earlier search have collected videos. With this on, a search starts from them and asks YouTube only for what they do not cover (nothing at all when they already hold plenty of strong fits).',
+            onchange: (e) => { prefs.smartSearch = e.target.checked; ctx.store.save(); } }),
+          ' Use my collected videos first (YouTube only for what is missing)') : null,
         ctx.hasKey
           ? h('div', { class: 'effort' },
             h('label', { class: 'field inline-field' }, h('span', null, 'Thoroughness'),
@@ -226,9 +231,30 @@ export function renderLog() {
     lines.push(`Nothing I know yet mentions “${filters.terms.join(' ')}”, so I ignored it${ctx.hasKey ? ' here (a web search will look for it)' : ''}.`);
   }
   const ignored = !busy && termsIgnored && filters.terms.length > 0;
-  fill(slots.log, !busy && !lines.length ? '' : h('details', { class: 'log', open: busy || ignored || lines.some((l) => l.startsWith('⚠')) },
+  fill(slots.log, !busy && !lines.length ? '' : h('details', { class: 'log', open: busy || ignored || ctx.ui.searchSkipped || lines.some((l) => l.startsWith('⚠')) },
     h('summary', null, busy ? 'Searching…' : 'What I just did'),
-    h('ol', null, lines.map((l) => h('li', null, l)))));
+    h('ol', null, lines.map((l) => h('li', null, l)))),
+  !busy && ctx.ui.searchSkipped ? h('p', { class: 'hint' }, h('button', { class: 'btn small', type: 'button', id: 'search-more', onclick: () => findRoutine({ force: true }) }, 'Search YouTube too')) : null,
+  !busy && lines.length && ctx.hasKey && aiGate() === 'ready' ? h('p', { class: 'hint' }, h('button', { class: 'btn small', type: 'button', id: 'ask-gemini-find', disabled: !!ctx.ui.aiFinding, onclick: askGeminiToo }, ctx.ui.aiFinding ? '✨ Gemini is looking…' : '✨ Ask Gemini too'),
+    ' Gemini searches the web for videos that fit your selection; YouTube confirms each one and your quality filter judges it.') : null);
+}
+
+/** "✨ Ask Gemini too": Gemini suggests videos for what is selected, YouTube confirms them, the quality filter keeps the good ones, and the list is ranked again. */
+async function askGeminiToo() {
+  const { ui, state } = ctx;
+  if (ui.busy || ui.aiFinding) return;
+  const say = (line) => { ui.log.push(line); renderLog(); };
+  ui.aiFinding = true; say('✨ Asking Gemini to look for more videos (it searches the web, so this takes a little while)…');
+  try {
+    const f = ui.filters;
+    const r = await findVideosWithGemini({ areas: f.areas, styles: f.styles, terms: f.terms, minMin: state.prefs.preferMin || null, progress: say });
+    for (const id of r.addedIds) ui.foundIds.add(id);
+    say(!r.suggested ? 'Gemini found no videos it was sure of.' : `Gemini suggested ${r.suggested} videos: ${r.added} are new to you${r.filtered ? `, ${r.filtered} were left out by your quality filter` : ''}${r.missing ? `, ${r.missing} did not exist on YouTube` : ''}.`);
+    ctx.store.save();
+    rankNow();
+  } catch (e) { say(`⚠ ${e.message}`); ctx.hooks.toast(e.message, 'error'); }
+  ui.aiFinding = false;
+  ctx.hooks.renderResults();
 }
 
 function destroyPlayer() { practice?.destroy(); practice = null; playerCtl?.destroy(); playerCtl = null; playerFor = null; playerBox = null; article = null; infoHost = null; }

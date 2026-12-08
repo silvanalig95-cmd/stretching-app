@@ -15,13 +15,14 @@ import { SearchIndex } from './index.js';
 import { areaLabel } from './lexicon.js';
 import { voiceText } from './teacher.js';
 import { normName } from './channel.js';
+import { searchPlan } from './searchplan.js';
 
 export const ctx = {
   store: null,
   hooks: { renderResults() {}, renderFilters() {}, renderLog() {}, toast(msg) { console.log(msg); }, navigate() {}, openTeacher() {} },
   ui: {
     tab: 'today',
-    filters: { areas: [], minMin: 10, maxMin: 25, styles: [], hints: [], terms: [], source: 'all', voice: '' },
+    filters: { areas: [], minMin: 20, maxMin: 90, styles: [], hints: [], terms: [], source: 'all', voice: '' },
     command: '',
     ranked: [],            // ranked candidates for the current filters
     featuredId: null,
@@ -141,7 +142,7 @@ export function rankNow() {
   ui.ranked = rankCandidates({
     videos: Object.values(state.videos), filters: ui.filters, model, textScores, libraryIds: libraryIds(), collectionIds: sourceCollection(ui.filters),
     trusted: state.prefs.trusted, blocked: state.blocked, blockedChannels: state.blockedChannels, favoriteChannels: state.favoriteChannels, teacherVoices: state.teacherVoices, myTeachers: state.myTeachers, adventure: state.prefs.adventure,
-    minScore: state.prefs.minScore, wantedKinds: state.prefs.wantedKinds,
+    minScore: state.prefs.minScore, wantedKinds: state.prefs.wantedKinds, preferMin: state.prefs.preferMin,
   });
   return ui.ranked;
 }
@@ -207,19 +208,30 @@ const say = (line) => { ctx.ui.log.push(line); ctx.hooks.renderLog(); };
  * for new candidates first. New finds are saved to the index for good (and to the
  * library too if "auto-add" is on).
  */
-export async function findRoutine({ web = ctx.state.prefs.searchWeb } = {}) {
+export async function findRoutine({ web = ctx.state.prefs.searchWeb, force = false } = {}) {
   const { ui, state, store } = ctx;
   if (ui.busy) return;
-  ui.busy = true; ui.log = []; ui.report = null; ui.foundIds = new Set(); ui.salt = 0; ui.shown.clear();
+  ui.busy = true; ui.log = []; ui.report = null; ui.foundIds = new Set(); ui.salt = 0; ui.shown.clear(); ui.searchSkipped = false;
   ui.reveal = 'results';   // bring the progress into view now, and the routine itself when it is there
   ctx.hooks.renderResults();
 
-  const api = web ? client() : null;
-  if (web && !api) say('No YouTube key yet, so showing what’s already known. Add a key in Settings to search the web.');
+  // The collection first: the nightly sweep and every earlier search have filled it. YouTube is asked only for what it doesn't cover:
+  // nothing when it holds plenty of strong fits, one light search for a few, the full search for hardly any.
+  let plan = null;
+  if (web && ctx.hasKey) {
+    rankNow();
+    plan = searchPlan({ ranked: ui.ranked, effort: effortFor(state.prefs.thoroughness), termsIgnored: ui.termsIgnored, force, hasKey: true, smart: state.prefs.smartSearch !== false });
+    if (plan.mode === 'skip') { ui.searchSkipped = true; say(`${plan.why[0].toUpperCase()}${plan.why.slice(1)} for this, so I did not search YouTube: no units spent. Press “Search YouTube too” to look for more.`); }
+    else if (plan.mode === 'light') say(`${plan.why[0].toUpperCase()}${plan.why.slice(1)}.`);
+    else if (!force && state.prefs.smartSearch !== false) say(`${plan.why[0].toUpperCase()}${plan.why.slice(1)}, so I am searching YouTube properly.`);
+  }
+  const api = web && plan?.mode !== 'skip' ? client() : null;
+  if (web && !client()) say('No YouTube key yet, so showing what’s already known. Add a key in Settings to search the web.');
   if (api) {
     try {
       await verifySuggestions(api);
-      const opts = runOptions();
+      const base = runOptions();
+      const opts = plan?.mode === 'light' ? { ...base, ...plan.opts, budget: Math.min(base.budget, plan.opts.budget) } : base;
       if (opts.budget < 120) throw new Error(`Only ${quotaInfo().left} units of today’s YouTube allowance are left, not enough for a search. It resets at midnight Pacific time.`);
       const res = await discover({ client: api, filters: ui.filters, state, rng: freshRng(), progress: say, opts });
       const before = new Set(Object.keys(state.videos));
@@ -279,9 +291,10 @@ async function verifySuggestions(api) {
   if (gone) say(`${gone} suggested video(s) no longer exist and were removed.`);
 }
 
-export async function growLibrary(areaIds, { keep = 20 } = {}) {
+export async function growLibrary(areaIds, { keep = 20, anyLength = false } = {}) {
   const prev = { ...ctx.ui.filters, areas: ctx.ui.filters.areas.map((a) => ({ ...a })) };
-  ctx.ui.filters = { areas: areaIds.map((id) => ({ id, mode: 'tight' })), minMin: null, maxMin: null, styles: [], hints: [], terms: [], source: 'all', voice: '' };
+  const prefer = ctx.state.prefs.preferMin ?? 0;   // you mostly want long videos: ask YouTube for those ("long" is 20 minutes and over), and only now and then for any length
+  ctx.ui.filters = { areas: areaIds.map((id) => ({ id, mode: 'tight' })), minMin: !anyLength && prefer >= 20 ? prefer : null, maxMin: null, styles: [], hints: [], terms: [], source: 'all', voice: '' };
   const api = client();
   if (!api) { ctx.ui.filters = prev; throw new Error('Add a YouTube key in Settings first.'); }
   ctx.ui.log = [];
@@ -406,7 +419,7 @@ export async function readMissingComments({ max = 300, keep = 20, onlyLibrary = 
   const { state } = ctx;
   const sc = scoring(state);
   const ids = (onlyLibrary ? Object.keys(state.library).filter((id) => state.videos[id]) : Object.keys(state.videos)).filter((id) => sc.verdict({ ...state.videos[id], id }).ok);   // (no units are spent on videos the quality filter turns away)
-  const res = await readCommentsFor({ client: api, state, ids, max, budget: quotaInfo().left - Math.max(20, keep), priority: new Set(Object.keys(state.library)), progress });
+  const res = await readCommentsFor({ client: api, state, ids, max, budget: quotaInfo().left - Math.max(20, keep), priority: new Set(Object.keys(state.library)), longSec: (state.prefs.preferMin ?? 0) * 60, progress });
   if (res.read) { ctx.store.save(); ctx.hooks.renderResults?.(); }
   return res;
 }
@@ -525,7 +538,7 @@ export function buildCombos() {
   const cands = rankCandidates({
     videos: Object.values(state.videos), filters: { ...f, minMin: 3, maxMin: hi, terms: [] }, model, libraryIds: libraryIds(), collectionIds: sourceCollection(f),
     trusted: state.prefs.trusted, blocked: state.blocked, blockedChannels: state.blockedChannels, favoriteChannels: state.favoriteChannels, teacherVoices: state.teacherVoices, myTeachers: state.myTeachers, adventure: state.prefs.adventure,
-    minScore: state.prefs.minScore, wantedKinds: state.prefs.wantedKinds,
+    minScore: state.prefs.minScore, wantedKinds: state.prefs.wantedKinds, preferMin: state.prefs.preferMin,
   });
   ui.combos = { ...composeCombos(cands, f, { minTotal: f.minMin ?? 10, maxTotal: hi }), key: comboKey(f) };
   return ui.combos;
